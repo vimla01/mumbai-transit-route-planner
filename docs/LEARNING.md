@@ -168,3 +168,113 @@ reshape semantics — which is Phase 2, where osmnx and networkx earn their plac
 - osmnx basics: `graph_from_polygon`, `network_type="walk"`, projecting to a
   metric CRS before measuring anything
 - Why RAPTOR needs footpaths between stops rather than a full street graph
+
+---
+
+# Phase 2 — Footpaths from the walk network
+
+## Concepts
+
+### Why a timetable router needs footpaths at all
+A journey is rarely train-only. Changing lines at Parel means walking to
+Prabhadevi; reaching a station from an address means walking too. RAPTOR models
+this as **footpaths**: directed station-to-station walking edges with a
+duration. They are deliberately not a full street graph — RAPTOR works over
+stops, so the street network is collapsed into stop-to-stop durations before
+the algorithm ever runs.
+
+### Transitive closure, and why RAPTOR demands it
+RAPTOR works in rounds; round *k* is "journeys using at most *k* trips". After
+each round it relaxes footpaths **once**. So if A→B and B→C exist but A→C does
+not, a traveller walking A→B→C only gets there in the *next* round, which
+RAPTOR accounts for as an extra trip — a transfer that never happened. Hence
+the requirement: the footpath set must be transitively closed.
+
+The uncomfortable corollary, which the data made concrete: **closure and a
+distance cap are mutually exclusive.** 600 m + 600 m = 1,200 m, which no 1 km
+cap can contain. Every real implementation picks one; we close exactly and warn
+on long composed paths rather than pretend the cap is closed.
+
+### Straight-line distance as an admissible lower bound
+Great-circle distance can never exceed walking distance, so filtering candidate
+pairs geometrically before routing them cannot discard a pair that would have
+qualified. This is the same property that makes haversine an admissible A*
+heuristic in Phase 4 — the lower-bound idea does real work twice.
+
+### Graph connectivity is a thing to check, not assume
+osmnx's default keeps only the largest connected component. If a station snaps
+into an isolated fragment it becomes unreachable and its footpaths silently
+vanish. Worth asserting: all 8 clusters came back as single components, and the
+worst station snap was 55 m.
+
+## The finding that mattered
+
+Mumbai's rail corridors are **pedestrian barriers**. Measured detour factors
+ran from 1.03× to **3.21×**:
+
+- Matunga ↔ Matunga Road: 367 m apart, **1,178 m on foot**
+- Kurla ↔ Tilaknagar: 1,167 m apart, **3,606 m on foot** (around a rail yard)
+- Parel ↔ Prabhadevi: 290 m apart, 322 m on foot (1.11× — no barrier between them)
+
+Consequence: a 1 km walking cap admits only **two** interchanges out of 28
+candidate pairs. Straight-line distance would have predicted far more. This is
+exactly why the footpaths are routed on a real network instead of estimated
+from coordinates — and why the cap is a flag with the measured table behind it.
+
+## Mistakes worth remembering
+
+**A test that encoded my assumption instead of reality.** I wrote
+`test_known_cross_line_interchanges_are_present` asserting Matunga ↔ Matunga
+Road would be a footpath, because 367 m is obviously walkable. The data said
+1,178 m. The fix was not to loosen the test but to invert it: there is now a
+test asserting the pair is *excluded*, with the measured distance and the
+reason in its docstring, so the surprise is recorded knowledge rather than a
+thing to rediscover.
+
+**A global default masquerading as an input.** `build_gtfs` read
+`data/derived/footpaths.csv` unconditionally, so building a *synthetic* feed in
+a test merged it with the *real* footpaths and errored on unknown stop ids. The
+path is now an explicit parameter, and a mismatch is a hard error. A function
+that silently reaches for global state is not a pure stage, however much it
+looks like one.
+
+## Likely interview questions
+
+**What is a footpath in a transit feed, and why not just use a street graph?**
+A directed stop-to-stop walking edge with a duration, in `transfers.txt`.
+RAPTOR operates over stops, not street nodes, so the street network is
+pre-collapsed into stop-to-stop durations. Keeping the street graph in the
+routing loop would multiply the search space for no gain on this query type.
+
+**Why must footpaths be transitively closed?**
+Because RAPTOR relaxes them once per round, and a round is a trip. Without
+closure a two-leg walk is charged an extra trip, so the Pareto front reports
+transfers the traveller never made. And since closure cannot coexist with a
+distance cap, that is a trade-off to state explicitly rather than a detail.
+
+**How do you avoid downloading all of Mumbai's street network?**
+Filter candidate pairs by straight-line distance first. It is a lower bound on
+walking distance, so the filter cannot lose a qualifying pair, and it reduced
+the problem to 8 clusters totalling ~169 km².
+
+**Your feed only has two footpaths. Isn't that broken?**
+No — it is the 1 km cap meeting Mumbai's geography. Walking distances here run
+up to 3.2× the straight line because rail corridors are only crossable at
+bridges, so genuine interchanges like Matunga ↔ Matunga Road measure 1,178 m.
+I kept the specified 1 km default and made the cap a flag, with the measured
+distances documented, so the decision to raise it is made on evidence.
+
+**How would you validate footpaths without ground truth?**
+Three cheap invariants that catch most errors: a walking route can never be
+shorter than the straight line (a build gate); footpaths must be symmetric for
+pedestrians; and every station must snap to the walk network within a few tens
+of metres. Then one hand-checked case — Parel ↔ Prabhadevi at 322 m and 4.3
+minutes, which matches the real walk.
+
+## Read before Phase 3
+
+- RAPTOR: rounds, marked stops, the route-scanning loop, target pruning
+- Why RAPTOR routes are **stop-sequence groups**, not GTFS `route_id`s
+- Pareto optimality over (arrival time, number of transfers)
+- Time-dependent Dijkstra as a correctness oracle, and why agreeing on arrival
+  time is a weaker claim than agreeing on the whole journey

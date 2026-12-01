@@ -355,3 +355,96 @@ catch, because both algorithms would read the same bad feed.
    355–500 m (~5–7 min at 4.5 km/h) from the walk graph, **and** Dadar
    reporting a 5–8 min same-station interchange from `transfer_times.csv`.
    Dadar W ↔ Dadar C is not a footpath; it is an intra-station transfer.
+
+---
+
+## 8. Phase 2 — walking network (OpenStreetMap, ODbL)
+
+Walk graphs downloaded via osmnx (`network_type="walk"`, `simplify=True`,
+`truncate_by_edge=True`) for 8 clusters covering ~169 km², cached as GraphML in
+`data/raw/osm/walk/`. 26,415 nodes in total; every cluster came back as a
+single connected component, and all 32 clustered stations snapped to a walkable
+node within **1–55 m**, so the network is dense enough to trust here.
+
+### 8.1 Mumbai's rail corridors are pedestrian barriers
+This is the finding that matters, and it was not predictable from straight-line
+distance. Measured walking distance against straight-line distance:
+
+| from | to | straight | walking | detour |
+|---|---|---|---|---|
+| PAREL | PRABHADEVI | 290 m | **322 m** | 1.11× |
+| CURREY ROAD | LOWER PAREL | 346 m | **668 m** | 1.93× |
+| DADAR | MATUNGA ROAD | 1,036 m | 1,065 m | 1.03× |
+| CHARNI ROAD | MARINE LINES | 888 m | 1,097 m | 1.24× |
+| DOCKYARD ROAD | REAY ROAD | 1,121 m | 1,107 m | 0.99×¹ |
+| MASJID | SANDHURST ROAD | 968 m | 1,117 m | 1.15× |
+| GTB NAGAR | SION | 953 m | 1,146 m | 1.20× |
+| DOMBIVLI | KOPAR | 987 m | 1,172 m | 1.19× |
+| MATUNGA | MATUNGA ROAD | 367 m | **1,178 m** | **3.21×** |
+| GRANT ROAD | MUMBAI CENTRAL | 784 m | 1,192 m | 1.52× |
+| CHUNABHATTI | SION | 845 m | 1,245 m | 1.47× |
+| CHURCHGATE | CSMT | 1,064 m | 1,301 m | 1.22× |
+| KINGS CIRCLE | MATUNGA | 927 m | 1,445 m | 1.56× |
+| DOCKYARD ROAD | SANDHURST ROAD | 910 m | 1,602 m | 1.76× |
+| KURLA | TILAKNAGAR | 1,167 m | **3,606 m** | **3.09×** |
+
+¹ Below 1.0 because the two station points sit slightly off their platforms;
+the walking route is still longer than the true platform-to-platform line.
+
+You cross a rail corridor only at a bridge, so pairs facing each other across
+the tracks pay a large detour. **Matunga ↔ Matunga Road** is the clearest case:
+367 m apart, 1,178 m on foot. **Kurla ↔ Tilaknagar** is 3,606 m around a rail
+yard.
+
+### 8.2 Consequence: the 1 km cap admits only two interchanges
+At the specified 1 km walking limit only **Parel ↔ Prabhadevi** (322 m) and
+**Currey Road ↔ Lower Parel** (668 m) qualify — 4 directed `transfers.txt`
+rows. Twelve further pairs are real interchanges that commuters use but which
+measure 1,010–1,445 m on foot.
+
+Raising the cap to **1,300 m** would admit 13 more pairs, including
+Matunga ↔ Matunga Road, Charni Road ↔ Marine Lines, GTB Nagar ↔ Sion and
+Churchgate ↔ CSMT. The cap is a CLI flag:
+
+```
+make footpaths                                    # 1,000 m (default)
+.venv/bin/python -m pipeline.build_footpaths --max-walk 1300
+```
+
+Kept at 1 km by default because that is the specified figure; the evidence for
+changing it is the table above, not a hunch.
+
+### 8.3 Transitive closure and the distance cap are incompatible
+RAPTOR relaxes footpaths once per round, and a round is a transfer. If A→B and
+B→C are footpaths but A→C is not, walking A→B→C costs an extra round and gets
+reported as a transfer the traveller never made — so the RAPTOR paper requires
+the footpath set to be transitively closed.
+
+But closure and a distance cap cannot both hold: if A→B is 600 m and B→C is
+600 m then A→C is 1,200 m, which any 1 km cap excludes, breaking closure again.
+There is no cap that is closed except an infinite one.
+
+We therefore close the set exactly within each cluster and record each entry's
+`hops`, accepting that closure may produce a long composed footpath; anything
+over 2.5 km is warned about rather than dropped. At the current cap the two
+qualifying pairs are disjoint, so closure added **0** entries — but the
+machinery is in place and tested for when the cap rises.
+
+### 8.4 Why Dadar is not here
+Dadar Western and Dadar Central share one coordinate (§4.3), so a walk graph
+has nothing to compute between them. Dadar's interchange is the 8-minute
+same-station transfer from `pipeline/transfer_times.csv`, which is what
+`transfers.txt` carries:
+
+```
+DADAR,DADAR,2,480,transfer_times.csv
+```
+
+### 8.5 Phase 2 acceptance
+
+| criterion | result |
+|---|---|
+| Parel ↔ Prabhadevi footpath exists and is sane | **322.4 m, 258 s (4.3 min), 1 hop** |
+| Dadar same-station interchange of 5–8 min | **480 s (8 min)** |
+| Every station snapped to the walk network | 32/32, worst snap 55 m |
+| Walking never shorter than the straight line | enforced as a build gate |

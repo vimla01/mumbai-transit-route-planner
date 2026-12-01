@@ -26,6 +26,7 @@ code, and no transit route is ever hardcoded anywhere.
 | `pipeline/clean/notes.py` | free text → structured service attributes |
 | `pipeline/clean/trips.py` | transpose, un-wrap midnight, join through-services |
 | `pipeline/clean/names.py` | station name matching and coordinate resolution |
+| `pipeline/build_footpaths.py` | OSM walk graph → station-to-station footpaths |
 | `pipeline/build_gtfs.py` | orchestration, validation gates, GTFS writing |
 | `pipeline/report.py` | the structured run report |
 | `pipeline/aliases.csv` | hand-verified name aliases, with provenance |
@@ -107,6 +108,38 @@ suburban stations but are not locals and some need a reservation. They get
 their own route with `lokal_is_suburban=0`: the router can filter them in
 Phase 3, and keeping flagged data is reversible where deleting it is not.
 
+### Footpaths are a cached artifact, not part of the GTFS build
+Deriving footpaths downloads road network; building the feed takes seconds.
+Mixing them would make every feed rebuild slow and online. So
+`build_footpaths.py` writes `data/derived/footpaths.csv` and `build_gtfs.py`
+folds it into `transfers.txt`. One module owns `transfers.txt`, and the GTFS
+build still works with no footpaths present — it warns and emits same-station
+times only.
+
+`build_gtfs.build()` takes `footpaths_path` explicitly rather than always
+reading the default location. That is not ceremony: a test caught the feed
+being merged with footpaths derived for a *different* stop set, which is now a
+hard error (`footpath_references_unknown_stop`).
+
+### Only clustered station pairs get a walk graph
+We want pairs within 1 km on foot. Straight-line distance is a lower bound on
+walking distance, so filtering on it first is provably lossless — and it turns
+"download Mumbai" into 8 small clusters, ~169 km². The filter width must stay
+at least as wide as the walking cap or the guarantee breaks, which is asserted
+in the tests rather than left as a comment.
+
+### Node snapping is hand-rolled
+osmnx's `nearest_nodes` needs scikit-learn for an unprojected graph. A cluster
+graph has a few thousand nodes and we snap about thirty stations, so a
+vectorised haversine is exact, instant, and avoids a heavy dependency used for
+nothing else.
+
+### Closure over cap
+See docs/DATA_SOURCES.md §8.3. Transitive closure and a distance cap cannot
+both hold, and RAPTOR needs closure for its transfer counts to mean anything.
+We close exactly within each cluster, record `hops` per entry, and warn on
+anything over 2.5 km instead of silently dropping it.
+
 ## Note for Phase 3 (the Go loader)
 
 `route_id` is **not** a RAPTOR route. Trips on `W-FAST` have different halt
@@ -114,6 +147,12 @@ patterns (`F-Adh` calls at Andheri, plain `F` does not), and RAPTOR requires
 that every trip on a route share one stop sequence. The loader must group trips
 into RAPTOR routes by **identical stop sequence**, then sort each group by
 departure time. Expect noticeably more RAPTOR routes than the 9 GTFS routes.
+
+`transfers.txt` mixes two kinds of row, distinguished by `lokal_source`:
+same-stop rows (`from_stop_id == to_stop_id`) carry the minimum interchange
+time at a station, and `footpath` rows connect two different stations with
+`lokal_walk_metres` and `lokal_hops`. The router needs both: the first bounds a
+platform change, the second is a walk leg to surface in the journey.
 
 Non-standard columns are prefixed `lokal_`. GTFS consumers ignore unknown
 fields, so the feed stays valid while carrying what the router needs.

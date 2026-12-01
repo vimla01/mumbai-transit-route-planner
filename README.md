@@ -16,8 +16,8 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | phase | scope | state |
 |---|---|---|
 | 1 | Data investigation + GTFS pipeline | **done** |
-| 2 | Footpaths from the OSM walk graph | next |
-| 3 | Router core: RAPTOR + TD-Dijkstra oracle | not started |
+| 2 | Footpaths from the OSM walk graph | **done** |
+| 3 | Router core: RAPTOR + TD-Dijkstra oracle | next |
 | 4 | First/last mile: spatial index + A* | not started |
 | 5 | REST API (Go, chi) | not started |
 | 6 | Benchmarks | not started |
@@ -34,17 +34,24 @@ A GTFS feed in `data/gtfs/` covering the Mumbai suburban network:
 | trips | 3,141 (3,142 physical trains, 1 excluded as Sunday-only) |
 | stop_times | 53,095 |
 | calendar | 4 weekday services — **no Sunday service**, deliberately |
+| transfers | 127 — 123 same-station interchange times + 4 walking footpaths |
 
 ## Quickstart
 
-Phase 1 needs only Python 3.12+ and the standard library.
+Phase 1 needs only Python 3.12+ and the standard library; Phase 2 adds osmnx
+in a local venv.
 
 ```bash
-make fetch    # download raw sources into data/raw/
-make gtfs     # build the feed into data/gtfs/
-make test     # 103 offline tests
-make report   # show the build's coverage + problem report
+make fetch      # download raw sources into data/raw/
+make gtfs       # build the feed into data/gtfs/
+make footpaths  # derive walking transfers (needs the venv; downloads OSM)
+make gtfs       # rebuild so transfers.txt picks the footpaths up
+make test       # 134 offline tests
+make report     # show the build's coverage + problem report
 ```
+
+Phase 1 needs no dependencies. `make footpaths` creates a venv and installs
+osmnx on first run.
 
 `make help` lists every target.
 
@@ -55,6 +62,10 @@ data/raw/mumbaidb.zip ──┐
                         ├─> decode ─> assemble trips ─> resolve stations ─> validate ─> data/gtfs/*.txt
 data/raw/osm/*.json ────┘
 ```
+
+Footpaths between nearby stations are derived separately from the
+OpenStreetMap walk network and cached, because that step downloads road data
+while the feed build is offline and fast.
 
 The timetable source is a custom binary format, stored station-by-station;
 GTFS wants it trip-by-trip. The pipeline transposes it, un-wraps times that
