@@ -6,6 +6,8 @@
 PYTHON ?= python3
 VENV   := .venv
 VPY    := $(VENV)/bin/python
+GO     ?= go
+ROUTER := router
 export PYTHONPATH := .
 
 .DEFAULT_GOAL := help
@@ -50,16 +52,42 @@ suggest-aliases: ## Build, printing alias candidates for any unmatched station
 	$(PYTHON) -m pipeline.build_gtfs --suggest-aliases
 
 .PHONY: test
-test: ## Run the pipeline test suite (offline)
-	$(PYTHON) -m unittest discover -s pipeline/tests -t . -v
+test: test-pipeline test-router ## Run every test suite
+
+.PHONY: test-pipeline
+test-pipeline: ## Run the pipeline test suite (offline)
+	$(PYTHON) -m unittest discover -s pipeline/tests -t .
+
+.PHONY: test-router
+test-router: ## Run the Go engine tests, including the correctness oracle
+	cd $(ROUTER) && $(GO) test ./... -count=1
+
+.PHONY: oracle
+oracle: ## Run only the RAPTOR vs TD-Dijkstra correctness oracle, verbosely
+	cd $(ROUTER) && $(GO) test ./internal/oracle/ -count=1 -v
+
+.PHONY: router-build
+router-build: ## Build the query CLI into router/bin/lokal
+	cd $(ROUTER) && $(GO) build -o bin/lokal ./cmd/lokal
+
+.PHONY: router-vet
+router-vet: ## gofmt check and go vet the routing engine
+	cd $(ROUTER) && test -z "$$(gofmt -l .)" || (echo "gofmt needed:"; gofmt -l .; exit 1)
+	cd $(ROUTER) && $(GO) vet ./...
+
+.PHONY: route
+route: ## Example query: make route FROM=ANDHERI TO=CSMT AT=09:00
+	cd $(ROUTER) && $(GO) run ./cmd/lokal -feed ../data/gtfs \
+	  -from $(or $(FROM),ANDHERI) -to $(or $(TO),CSMT) \
+	  -depart $(or $(AT),09:00) -day $(or $(DAY),weekday) -oracle
 
 .PHONY: report
 report: ## Show the last build report
 	@cat data/gtfs/BUILD_REPORT.txt
 
 .PHONY: clean
-clean: ## Remove the generated feed (keeps downloaded raw data)
-	rm -rf data/gtfs
+clean: ## Remove the generated feed and router build output (keeps raw data)
+	rm -rf data/gtfs router/bin
 
 .PHONY: distclean
 distclean: clean ## Also remove downloaded raw data and derived footpaths

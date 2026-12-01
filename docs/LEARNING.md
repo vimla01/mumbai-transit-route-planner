@@ -278,3 +278,134 @@ minutes, which matches the real walk.
 - Pareto optimality over (arrival time, number of transfers)
 - Time-dependent Dijkstra as a correctness oracle, and why agreeing on arrival
   time is a weaker claim than agreeing on the whole journey
+
+---
+
+# Phase 3 — RAPTOR, time-dependent Dijkstra, and the oracle
+
+## Concepts
+
+### Why timetable routing is not shortest-path
+Walking is time-independent: an edge costs the same whenever you reach it.
+Transit is not — reaching Andheri at 08:59 or 09:01 can change your journey by
+twenty minutes, because you catch a different train. So "the cost of an edge"
+is a *function of arrival time*, and plain Dijkstra over a static graph is
+simply the wrong model.
+
+There are two standard fixes, and this phase implements both:
+
+1. **Expand time into the graph** (time-dependent / time-expanded Dijkstra):
+   add a node per vehicle-at-stop event so every edge cost becomes constant
+   again. Correct, conceptually simple, and large.
+2. **Abandon the graph** (RAPTOR): work in rounds over the timetable arrays
+   directly. No priority queue, no graph, and transfers fall out for free.
+
+### RAPTOR in one paragraph
+Round *k* computes the earliest arrival at every stop using at most *k* trips.
+Each round collects the routes touching any stop that improved in the previous
+round, scans each such route once along its stop array — riding the earliest
+catchable trip and re-boarding whenever an earlier trip becomes available —
+then relaxes footpaths. It stops when a round improves nothing. Because round
+number equals trip count, the sequence of per-round arrivals at the destination
+*is* the Pareto front over (arrival time, transfers).
+
+### The two optimisations that make it fast
+- **Marked stops**: only stops improved last round can lead to new
+  improvements, so only routes touching those stops are scanned.
+- **Target pruning**: an arrival that cannot beat the best known arrival at the
+  destination can never contribute to an answer, so it is not propagated.
+
+### Pareto optimality
+A journey is *dominated* if another is at least as good on every axis and
+better on one. Offering a dominated option is noise: nobody wants one more
+change for the same arrival time. Keeping a per-round best and admitting a
+round only when it strictly improves gives the non-dominated set directly.
+
+### Bit-level and layout concerns
+`int32` indexes rather than pointers, parallel slices rather than structs,
+grouped by route then trip then stop. The whole network is a few hundred
+kilobytes laid out this way, so the hot loop is sequential reads. This is the
+same instinct as the Phase 1 decoder's bit-packing: the data is small, so make
+it dense and let the cache do the work.
+
+## The mistake worth remembering
+
+**A buffer swap that silently disabled a feature.** The round-0 footpath
+relaxation ran *after* I had already rotated the frontier buffers, so it read
+an empty frontier and walking from the origin never happened. Nothing crashed
+and most queries were unaffected, because most journeys begin with a train. It
+surfaced only because a test asserted a walk-only journey from A to B.
+
+Two lessons. First, the fix was to give the rotation a name
+(`Searcher.rotate`) and call it in one place, rather than swapping slices by
+hand at each site — an operation worth doing twice is worth naming. Second,
+the test that caught it was the one case I nearly did not write, because
+"obviously you'd just walk" felt too trivial to test.
+
+## Likely interview questions
+
+**Explain RAPTOR to someone who knows Dijkstra.**
+Dijkstra explores by cost order and needs a priority queue and a graph.
+RAPTOR explores by *number of trips*: round k is "everywhere you can be using
+at most k trains". Each round scans whole routes as arrays rather than
+relaxing edges, so there is no queue and no graph, and the round index gives
+you the transfer count for free. On a timetable it is typically an order of
+magnitude faster, and it answers "fastest with at most one change" natively.
+
+**Why must round k read round k−1's labels when deciding what to board?**
+Because boarding is what consumes a round. If round k could board using labels
+it wrote in round k, one round could chain arbitrarily many trips, every
+arrival would collapse into round 1, and the transfer counts — the whole
+reason to use RAPTOR — would be fiction.
+
+**What is target pruning and when does it help?**
+Before propagating an arrival at a stop, compare it to the best arrival known
+at the destination; if it cannot beat that, discard it. It helps most on long
+queries where large parts of the network are reachable but irrelevant. It can
+never change the answer, because a label worse than a known destination
+arrival cannot be part of a better journey to that destination.
+
+**Why do GTFS routes need regrouping before RAPTOR can use them?**
+RAPTOR scans a route as one array of stops, so every trip on a route must
+visit the same stops in the same order. GTFS `route_id` is an operational
+label: this feed's `W-FAST` mixes trips that call at Andheri with trips that
+skip it. Regrouping by actual stop pattern turned 9 GTFS routes into 375
+RAPTOR routes. There is a second requirement too — trips on a route must not
+overtake each other, because the earliest-catchable-trip lookup is a binary
+search. The real feed had 2 overtaking cases, which the loader splits.
+
+**How do you know your router is correct?**
+By cross-checking it against a different algorithm rather than against my own
+expectations. A time-dependent Dijkstra over a time-expanded graph computes
+earliest arrival by completely different means; 1,000 seeded random queries
+must give identical arrival times. A bug would have to exist identically in
+both to survive. The arrival time is the weaker claim, so a separate check
+replays each reconstructed journey against the timetable: every leg's
+departure and arrival must match the trip it claims to use, legs must be
+contiguous, and every train-to-train change must respect the interchange time.
+
+**Why is agreeing on arrival time weaker than agreeing on the journey?**
+Because a search can report the right number and hand back nonsense legs. The
+oracle pins the number; the journey validator pins the itinerary. They fail
+for different reasons, which is the point of having both.
+
+**How did you choose the five-round cap?**
+Measured it, rather than guessed. Comparing the 5-round cap against a 12-round
+run over the same 1,000 queries, no query does worse — and the deepest optimal
+journey uses exactly 5 trips. So the cap is sufficient with **zero** headroom
+on this network, which is worth knowing: if the Metro is added in a later
+phase, that test is the one that will catch the cap becoming too small.
+
+**Is the engine thread-safe?**
+The `Feed` is read-only once loaded, so any number of goroutines may share it.
+A `Searcher` owns mutable scratch buffers and is not safe to share; Phase 5
+keeps a `sync.Pool` of them over one `Feed`. Reusing scratch matters because
+otherwise allocation, not routing, dominates the benchmark.
+
+## Read before Phase 4
+
+- k-d trees and uniform grids for nearest-neighbour lookup on ~123 points
+- A\* with the haversine heuristic, and why admissibility (never
+  over-estimating) is what preserves optimality
+- Multi-source RAPTOR initialisation: feeding several k-nearest stations in as
+  initial arrivals, each with its own walking offset

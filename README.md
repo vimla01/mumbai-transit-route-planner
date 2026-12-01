@@ -36,6 +36,38 @@ A GTFS feed in `data/gtfs/` covering the Mumbai suburban network:
 | calendar | 4 weekday services — **no Sunday service**, deliberately |
 | transfers | 127 — 123 same-station interchange times + 4 walking footpaths |
 
+## What Phase 3 produces
+
+A routing engine in Go (standard library only) that reads nothing but the
+files in `data/gtfs/`:
+
+| | |
+|---|---|
+| RAPTOR | round-based earliest arrival, marked stops, target pruning, max 5 rounds |
+| Pareto set | fastest vs fewest changes, on (arrival time, number of trips) |
+| TD-Dijkstra | Dijkstra over a time-expanded graph, used as the correctness oracle |
+| journeys | per-leg board/alight stops, times, train number, intermediate stops, walk legs |
+
+The loader regroups the feed's 9 GTFS routes into **375 RAPTOR routes** by
+stop pattern, because RAPTOR needs one stop sequence per route and a fast
+local serves a different stop set from a slow one.
+
+```
+$ make route FROM=ANDHERI TO=CSMT AT=09:00
+
+option 1: depart 09:02:00, arrive 09:48:00 (46m, 0 transfers)
+    train 46m  ANDHERI 09:02:00 -> CSMT 09:48:00  [98724 Csmt, slow]
+option 2: depart 09:03:00, arrive 09:44:00 (41m, 1 transfer)
+    train 16m  ANDHERI 09:03:00 -> DADAR 09:19:00  [90238 Churchgate, fast]
+    train 15m  DADAR 09:29:00 -> CSMT 09:44:00     [95310 Csmt, fast]
+
+oracle: TD-Dijkstra arrival 09:44:00; RAPTOR best 09:44:00  AGREE
+```
+
+Correctness is established by a cross-check, not by self-assertion: 1,000
+seeded random queries must give RAPTOR the same earliest arrival as the
+independently written time-dependent Dijkstra (`make oracle`).
+
 ## Quickstart
 
 Phase 1 needs only Python 3.12+ and the standard library; Phase 2 adds osmnx
@@ -46,12 +78,14 @@ make fetch      # download raw sources into data/raw/
 make gtfs       # build the feed into data/gtfs/
 make footpaths  # derive walking transfers (needs the venv; downloads OSM)
 make gtfs       # rebuild so transfers.txt picks the footpaths up
-make test       # 134 offline tests
+make test       # 134 Python + 57 Go tests
+make route      # route Andheri -> CSMT and cross-check against the oracle
+make oracle     # 1000 seeded queries: RAPTOR vs TD-Dijkstra
 make report     # show the build's coverage + problem report
 ```
 
-Phase 1 needs no dependencies. `make footpaths` creates a venv and installs
-osmnx on first run.
+Phase 1 needs no dependencies and Phase 3 needs only Go 1.24+.
+`make footpaths` creates a venv and installs osmnx on first run.
 
 `make help` lists every target.
 

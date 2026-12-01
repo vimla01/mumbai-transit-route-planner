@@ -156,3 +156,109 @@ platform change, the second is a walk leg to surface in the journey.
 
 Non-standard columns are prefixed `lokal_`. GTFS consumers ignore unknown
 fields, so the feed stays valid while carrying what the router needs.
+
+---
+
+# Phase 3 — the routing engine (Go)
+
+```
+router/
+├── cmd/lokal/            query CLI (Phase 5 puts REST in front of the same engine)
+├── internal/gtfs/        loader -> flat arrays, time types, EarliestTrip
+├── internal/raptor/      RAPTOR + journey reconstruction
+├── internal/tddijkstra/  time-expanded Dijkstra (the oracle)
+├── internal/feedtest/    synthetic feed builder shared by the tests
+└── internal/oracle/      the cross-check: 1000 seeded queries
+```
+
+Standard library only. No chi yet (Phase 5), no third-party anything.
+
+## Flat arrays, not a graph of structs
+
+123 stops and 53,095 stop times fit in a few hundred kilobytes as parallel
+`int32` slices. Stored that way, RAPTOR's inner loop walks memory
+sequentially; a pointer-rich object graph of the same data would be several
+times larger and scattered across the heap. So the layout is the one from the
+RAPTOR paper: grouped by route, then trip, then stop, with a transposed index
+from each stop back to the routes serving it.
+
+`StopIdx`, `RouteIdx` and `TripIdx` are distinct named types, so passing one
+where another is expected is a compile error rather than a silently wrong
+lookup into the wrong array.
+
+## `route_id` is not a RAPTOR route
+
+This is the loader's main job. RAPTOR requires every trip on a route to visit
+the same stops in the same order, because scanning a route means walking one
+array. The feed's `W-FAST` contains trips with different halt patterns, so
+trips are regrouped by their actual stop sequence: **9 GTFS routes become 375
+RAPTOR routes.**
+
+A second, subtler requirement: trips within a route must not overtake one
+another, because `EarliestTrip` binary-searches them. Two trains calling at
+exactly the same stops normally do not overtake, but nothing guarantees it, and
+the real feed contains **2 cases that do**. The loader detects this and splits
+the offending pattern into as few non-overtaking bands as necessary. A test
+asserts the invariant over the whole feed.
+
+## One change-time rule, shared by both algorithms
+
+`Feed.ChangeTime(stop, origin)` returns zero at the journey's origin and
+`MinTransfer[stop]` everywhere else. Both RAPTOR and the Dijkstra oracle call
+it rather than reimplementing the rule.
+
+That is not tidiness, it is what makes the oracle mean anything: if the two
+searches disagreed about transfer times they would disagree on nearly every
+query, and the cross-check would be testing the discrepancy rather than the
+algorithms.
+
+## The round invariant
+
+After round *k*, `tau[k][p]` is the earliest arrival at `p` using at most *k*
+trips. Boarding decisions in round *k* read `tau[k-1]`, never `tau[k]`.
+Reading `tau[k]` would let a single round chain unlimited trips, and every
+transfer count — and therefore the whole Pareto set — would be meaningless.
+
+Footpath relaxation reads a **snapshot** of the stops improved in the round and
+does not chain, which is precisely why the footpath set must be transitively
+closed (§8.3 of DATA_SOURCES). Without closure a two-leg walk slips into the
+next round and is reported as a trip nobody took.
+
+## Why a time-expanded Dijkstra as the oracle
+
+Dijkstra needs edge costs independent of arrival time, which a timetable
+violates. Expanding time into the graph fixes that:
+
+```
+stop node p        "standing at stop p"
+aboard node (t,i)  "on trip t, having just arrived at its i-th stop"
+
+board   stop p       -> aboard (t,i+1)  at Arrival(t,i+1)   [charges change time]
+ride    aboard (t,i) -> aboard (t,i+1)  at Arrival(t,i+1)   [free]
+alight  aboard (t,i) -> stop stops[i]   at Arrival(t,i)     [free]
+walk    stop p       -> stop q          at label + footpath
+```
+
+An aboard node's label is always exactly `Arrival(t,i)`, which keeps the
+expansion monotone so Dijkstra stays valid. Change time is charged only on a
+board edge, so staying aboard through a stop is free — matching RAPTOR.
+
+Only the **earliest catchable trip** per (route, position) needs a board edge:
+trips in a route never overtake, so the earliest one dominates all later ones
+at every subsequent stop.
+
+## Pareto set
+
+A journey is kept only when its round strictly improves on every earlier
+round. More trips for an equal or later arrival is never worth offering, so
+`W-FAST` arriving at the same minute as a direct train with one more change is
+dropped rather than shown. The result is ordered by increasing trips, so the
+first entry is the fewest-changes option and the last is the fastest.
+
+## Scratch reuse and concurrency
+
+A query needs arrays of size rounds x stops. Allocating those per request would
+make allocation, not routing, the dominant cost in Phase 6's benchmark, so a
+`Searcher` owns reusable buffers. A `Searcher` is **not** safe for concurrent
+use; the `Feed` behind it is read-only after `Load` returns. Phase 5 therefore
+keeps one shared `Feed` and a `sync.Pool` of `Searcher`s.
