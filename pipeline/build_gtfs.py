@@ -37,6 +37,7 @@ import sys
 from pathlib import Path
 
 from .clean import names as names_mod
+from .clean.notes import DAY_NAMES, service_id_for
 from .clean.trips import Trip, build_line_trips, join_through_services, validate_trips
 from .fetch import download, sources
 from .mumbaidb import SUBURBAN_LINES, decode_all, read_station_coordinates
@@ -104,27 +105,60 @@ def _write(path: Path, header: list[str], rows: list[dict]) -> int:
     return len(rows)
 
 
+def _route_id(trip: Trip) -> str:
+    """GTFS route for a trip: line x service class.
+
+    Long-distance services (expresses, MEMUs, shuttles that Mobond lists inside
+    the Western index) get their OWN route rather than being mixed in with the
+    locals or dropped. Keeping them, flagged, is the reversible choice: the
+    router can filter on `lokal_is_suburban` in Phase 3, and no data is lost
+    in the meantime.
+    """
+    if trip.attrs.is_long_distance:
+        return f"{trip.line_code}-LONG_DISTANCE"
+    return f"{trip.line_code}-{trip.attrs.service_class.upper()}"
+
+
 def _service_id(trip: Trip) -> str:
     """Which calendar service a trip belongs to.
 
-    Phase 1 emits NO Sunday service. The source has one dataset whose only
-    day information is free text like "Not on Sunday"; a Sunday timetable
-    derived by subtraction would look plausible and be wrong, because the
-    railways publish a genuinely different Sunday schedule. A Sunday query
-    returning nothing is the honest answer. See docs/DATA_SOURCES.md §7.3.
+    Phase 1 emits NO Sunday service. The source has one dataset whose only day
+    information is free text like "Not on Sunday"; a Sunday timetable derived
+    by subtraction would look plausible and be wrong, because the railways
+    publish a genuinely different Sunday schedule. A Sunday query returning
+    nothing is the honest answer. See docs/DATA_SOURCES.md §7.3.
+
+    Services are therefore keyed on the train's running days minus Sunday, so
+    a "Not on Thursday & Friday" train gets its own calendar entry rather than
+    being rounded to the nearest convenient one.
     """
-    return "MON_SAT" if trip.attrs.runs_saturday else "MON_FRI"
+    return service_id_for(trip.attrs.weekday_days)
 
 
-def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
+def build(
+    out_dir: Path,
+    force: bool = False,
+    suggest: bool = False,
+    zip_path: Path | None = None,
+    osm_path: Path | None = None,
+    lines: list[str] | None = None,
+) -> RunReport:
+    """Run the whole pipeline and write a GTFS feed into `out_dir`.
+
+    `zip_path`/`osm_path` let a caller supply sources directly instead of
+    downloading them; the tests use that to run end-to-end against a synthetic
+    database with no network access. `lines` restricts which lines to decode,
+    which the tests use too -- by default every line in SUBURBAN_LINES must be
+    present, and a missing one is a hard failure rather than a quiet omission.
+    """
     report = RunReport()
 
     # ---- fetch ---------------------------------------------------------
-    zip_path = download.fetch_mumbaidb(force=force)
-    osm_path = download.fetch_osm_stations(force=force)
+    zip_path = zip_path or download.fetch_mumbaidb(force=force)
+    osm_path = osm_path or download.fetch_osm_stations(force=force)
 
     # ---- decode --------------------------------------------------------
-    lines, version = decode_all(zip_path, report)
+    decoded, version = decode_all(zip_path, report, lines)
     import zipfile
 
     with zipfile.ZipFile(zip_path) as zf:
@@ -133,7 +167,7 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
 
     # ---- assemble trips ------------------------------------------------
     all_trips: list[Trip] = []
-    for code, line in lines.items():
+    for code, line in decoded.items():
         trips = build_line_trips(line, report)
         report.count("trips", f"{code}_trips_before_join", len(trips))
         all_trips.extend(trips)
@@ -141,6 +175,23 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
 
     all_trips = join_through_services(all_trips, report)
     report.count("trips", "trips_after_join", len(all_trips))
+
+    # A train that runs ONLY on days this feed does not cover (i.e. Sunday)
+    # must not be emitted at all -- serving it on a Tuesday would be a lie.
+    kept: list[Trip] = []
+    for t in all_trips:
+        if not t.attrs.weekday_days:
+            report.warn(
+                "trips",
+                "excluded_no_weekday_service",
+                f"train {t.trip_id} runs only on "
+                f"{sorted(t.attrs.runs_days)} (note: {t.note_raw!r})",
+            )
+            continue
+        kept.append(t)
+    report.count("trips", "trips_excluded_no_weekday_service", len(all_trips) - len(kept))
+    all_trips = kept
+    report.count("trips", "trips_long_distance", sum(1 for t in all_trips if t.attrs.is_long_distance))
     report.count(
         "trips", "trips_crossing_midnight", sum(1 for t in all_trips if t.crosses_midnight)
     )
@@ -256,21 +307,23 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
     # routes: line x service class, only those actually used
     used_routes: dict[str, dict] = {}
     for t in all_trips:
-        rid = f"{t.line_code}-{t.attrs.service_class.upper()}"
+        rid = _route_id(t)
+        label = "long-distance" if t.attrs.is_long_distance else t.attrs.service_class.replace("_", "-")
         used_routes.setdefault(
             rid,
             {
                 "route_id": rid,
                 "agency_id": AGENCY_ID,
-                "route_short_name": f"{t.line_code} {t.attrs.service_class.replace('_', '-')}",
-                "route_long_name": f"{SUBURBAN_LINES.get(t.line_code, t.line_code)} "
-                                   f"({t.attrs.service_class.replace('_', '-')})",
+                "route_short_name": f"{t.line_code} {label}",
+                "route_long_name": f"{SUBURBAN_LINES.get(t.line_code, t.line_code)} ({label})",
                 "route_type": ROUTE_TYPE_RAIL,
+                "lokal_is_suburban": int(not t.attrs.is_long_distance),
             },
         )
     n = _write(
         out_dir / "routes.txt",
-        ["route_id", "agency_id", "route_short_name", "route_long_name", "route_type"],
+        ["route_id", "agency_id", "route_short_name", "route_long_name", "route_type",
+         "lokal_is_suburban"],
         [used_routes[k] for k in sorted(used_routes)],
     )
     report.count("write", "routes", n)
@@ -285,18 +338,19 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
             f"version.txt={version!r}; feed_start_date set to today instead",
         )
     end = start + dt.timedelta(days=365)
-    cal_rows = [
-        {
-            "service_id": "MON_FRI", "monday": 1, "tuesday": 1, "wednesday": 1,
-            "thursday": 1, "friday": 1, "saturday": 0, "sunday": 0,
-            "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"),
-        },
-        {
-            "service_id": "MON_SAT", "monday": 1, "tuesday": 1, "wednesday": 1,
-            "thursday": 1, "friday": 1, "saturday": 1, "sunday": 0,
-            "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"),
-        },
-    ]
+    # One calendar row per distinct running-day set present in the feed, so no
+    # trip is forced into a service that does not match its note.
+    day_sets = {t.attrs.weekday_days for t in all_trips}
+    cal_rows = []
+    for days in sorted(day_sets, key=lambda d: (-len(d), sorted(d))):
+        row = {
+            "service_id": service_id_for(days),
+            "start_date": start.strftime("%Y%m%d"),
+            "end_date": end.strftime("%Y%m%d"),
+        }
+        for idx, day_name in enumerate(DAY_NAMES):
+            row[day_name] = int(idx in days)
+        cal_rows.append(row)
     _write(
         out_dir / "calendar.txt",
         ["service_id", "monday", "tuesday", "wednesday", "thursday", "friday",
@@ -308,7 +362,7 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
     # trips + stop_times
     trip_rows, st_rows = [], []
     for t in sorted(all_trips, key=lambda x: (x.line_code, x.departure, x.trip_id)):
-        rid = f"{t.line_code}-{t.attrs.service_class.upper()}"
+        rid = _route_id(t)
         # direction_id: 0 = along increasing station index on the owning line.
         direction = 0 if t.stops[-1].station_idx >= t.stops[0].station_idx else 1
         trip_rows.append(
@@ -326,6 +380,10 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
                 "lokal_car_count": t.attrs.car_count or "",
                 "lokal_holiday_sensitive": int(t.attrs.holiday_sensitive),
                 "lokal_through_running": int(t.attrs.through_running),
+                "lokal_is_long_distance": int(t.attrs.is_long_distance),
+                "lokal_runs_days": "".join(
+                    DAY_NAMES[d][:2].upper() for d in sorted(t.attrs.runs_days)
+                ),
                 "lokal_lines": "|".join(t.lines_served),
                 "lokal_pattern_raw": t.service_pattern_raw,
                 "lokal_note_raw": t.note_raw,
@@ -351,7 +409,8 @@ def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
         ["route_id", "service_id", "trip_id", "trip_headsign", "direction_id",
          "lokal_train_number", "lokal_service_class", "lokal_is_ac",
          "lokal_is_ladies_special", "lokal_car_count", "lokal_holiday_sensitive",
-         "lokal_through_running", "lokal_lines", "lokal_pattern_raw", "lokal_note_raw"],
+         "lokal_through_running", "lokal_is_long_distance", "lokal_runs_days",
+         "lokal_lines", "lokal_pattern_raw", "lokal_note_raw"],
         trip_rows,
     )
     report.count("write", "trips", n)

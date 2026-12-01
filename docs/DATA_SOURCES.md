@@ -74,11 +74,19 @@ Implications:
 | line | code | stations | trains | stop_times | avg stops/train | numbered |
 |---|---|---|---|---|---|---|
 | Western | `W` | 37 | 1,436 | 22,026 | 15.3 | 100% |
-| Central | `C` | 51 | 892 | 17,118 | 19.2 | 100% |
-| Harbour | `H` | 35 | 688 | 12,946 | 18.8 | 100% |
-| Trans-Harbour | `T` | 17 | 262 | 3,138 | 12.0 | 100% |
+| Central | `C` | 51 | 892 | 16,894 | 18.9 | 100% |
+| Harbour | `H` | 35 | 688 | 12,521 | 18.2 | 100% |
+| Trans-Harbour | `T` | 17 | 262 | 2,802 | 10.7 | 100% |
 | Uran | `U` | 11 | 50 | 474 | 9.5 | 100% |
-| **core total** | | **123 distinct** | **3,328 entries / 3,142 physical** | **55,702** | | |
+| **core total** | | **123 distinct** | **3,328 entries / 3,142 physical** | **54,717** | | |
+
+Stop-record counts above are for CANONICAL station files only. An earlier pass
+counted 55,702 by also reading the stale duplicate station files described in
+§4.4 (`C/AMBERNATH`, `H/SEAWOOD DARAVE`, `T/DIGHA`, `T/SEAWOOD DARAVE`,
+`U/SEAWOOD DARAVE`), which contribute 985 records that must not be used. After
+merging through-services the feed contains **53,095** `stop_times` rows across
+**3,141** trips -- 3,142 physical trains minus one that runs on Sunday only and
+so has no weekday service to emit.
 
 Also present (later phases): Metro 1 (`MM1WD`/`MM1WE`, 12 stations, 278
 trains each), Metro 3 (`MM3WD`/`MM3WE`, 27 stations), Metro 2A/7 (`MMAD`,

@@ -268,12 +268,16 @@ def _merge_pair(a: Trip, b: Trip, report=None) -> Trip:
             is_ac=long_.attrs.is_ac or short.attrs.is_ac,
             is_ladies_special=long_.attrs.is_ladies_special or short.attrs.is_ladies_special,
             car_count=long_.attrs.car_count or short.attrs.car_count,
-            runs_sunday=long_.attrs.runs_sunday and short.attrs.runs_sunday,
-            runs_saturday=long_.attrs.runs_saturday and short.attrs.runs_saturday,
+            # Either listing's day restriction applies: if one half says the
+            # train does not run on Sunday, the train does not run on Sunday.
+            runs_days=long_.attrs.runs_days & short.attrs.runs_days,
             holiday_sensitive=long_.attrs.holiday_sensitive or short.attrs.holiday_sensitive,
             through_running=True,
+            is_long_distance=long_.attrs.is_long_distance or short.attrs.is_long_distance,
             platform_hints=long_.attrs.platform_hints,
             pattern_recognised=long_.attrs.pattern_recognised,
+            day_restriction_found=long_.attrs.day_restriction_found
+            or short.attrs.day_restriction_found,
             unparsed_fragments=long_.attrs.unparsed_fragments,
         ),
         stops=stops,
