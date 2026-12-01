@@ -61,8 +61,8 @@ class SyntheticBuildTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
         cls.out = root / "gtfs"
-        zip_path = root / "db.zip"
-        osm_path = root / "osm.json"
+        cls.zip_path = zip_path = root / "db.zip"
+        cls.osm_path = osm_path = root / "osm.json"
 
         coords = {
             "ALPHA": (19.000, 72.800),
@@ -126,8 +126,18 @@ class SyntheticBuildTest(unittest.TestCase):
             json.dumps(fixtures.osm_payload([(n.title(), *c) for n, c in coords.items()])),
             encoding="utf-8",
         )
+        # Footpaths for THIS feed's own stops. Passing a path explicitly also
+        # guards the bug this test caught: build() must never silently merge
+        # whatever footpaths happen to sit in the default location.
+        cls.footpaths = root / "footpaths.csv"
+        cls.footpaths.write_text(
+            "from_stop_id,to_stop_id,walk_metres,walk_seconds,hops,straight_line_metres\n"
+            "ALPHA,BETA,400.0,320,1,350.0\n"
+            "BETA,ALPHA,400.0,320,1,350.0\n",
+            encoding="utf-8",
+        )
         cls.report = build(cls.out, zip_path=zip_path, osm_path=osm_path,
-                           lines=["W", "H"])
+                           lines=["W", "H"], footpaths_path=cls.footpaths)
         cls.stops = read_rows(cls.out / "stops.txt")
         cls.trips = read_rows(cls.out / "trips.txt")
         cls.stop_times = read_rows(cls.out / "stop_times.txt")
@@ -239,10 +249,35 @@ class SyntheticBuildTest(unittest.TestCase):
         self.assertEqual({s["stop_id"] for s in self.stops}, used)
 
     def test_transfers_cover_every_stop_with_a_positive_time(self):
-        self.assertEqual(len(self.transfers), len(self.stops))
+        same_station = [t for t in self.transfers
+                        if t["from_stop_id"] == t["to_stop_id"]]
+        self.assertEqual(len(same_station), len(self.stops))
         for t in self.transfers:
             self.assertEqual(t["transfer_type"], "2")
             self.assertGreater(int(t["min_transfer_time"]), 0)
+
+    def test_footpaths_are_merged_into_transfers(self):
+        walk = [t for t in self.transfers if t["lokal_source"] == "footpath"]
+        self.assertEqual(len(walk), 2)
+        row = next(t for t in walk if t["from_stop_id"] == "ALPHA")
+        self.assertEqual(row["to_stop_id"], "BETA")
+        self.assertEqual(row["min_transfer_time"], "320")
+        self.assertEqual(row["lokal_walk_metres"], "400.0")
+
+    def test_footpath_to_an_unknown_stop_is_an_error(self):
+        """A feed and its footpaths must be built from the same stop set."""
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "bad.csv"
+            bad.write_text(
+                "from_stop_id,to_stop_id,walk_metres,walk_seconds,hops,straight_line_metres\n"
+                "ALPHA,NOWHERE,400.0,320,1,350.0\n",
+                encoding="utf-8",
+            )
+            report = build(Path(d) / "out", zip_path=self.zip_path,
+                           osm_path=self.osm_path, lines=["W", "H"],
+                           footpaths_path=bad)
+        self.assertIn("footpath_references_unknown_stop",
+                      {p.kind for p in report.errors})
 
     def test_stale_station_file_did_not_become_a_stop(self):
         self.assertNotIn("ALPHAA", [s["stop_id"] for s in self.stops])
