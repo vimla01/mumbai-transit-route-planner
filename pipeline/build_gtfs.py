@@ -37,6 +37,7 @@ import sys
 from pathlib import Path
 
 from .clean import names as names_mod
+from .build_footpaths import load_footpaths
 from .clean.notes import DAY_NAMES, service_id_for
 from .clean.trips import Trip, build_line_trips, join_through_services, validate_trips
 from .fetch import download, sources
@@ -142,12 +143,15 @@ def build(
     zip_path: Path | None = None,
     osm_path: Path | None = None,
     lines: list[str] | None = None,
+    footpaths_path: Path | None = None,
 ) -> RunReport:
     """Run the whole pipeline and write a GTFS feed into `out_dir`.
 
     `zip_path`/`osm_path` let a caller supply sources directly instead of
     downloading them; the tests use that to run end-to-end against a synthetic
-    database with no network access. `lines` restricts which lines to decode,
+    database with no network access. `footpaths_path` likewise: a feed must be
+    merged with the footpaths derived for ITS OWN stops, never with whatever
+    happens to be in the default location. `lines` restricts which lines to decode,
     which the tests use too -- by default every line in SUBURBAN_LINES must be
     present, and a missing one is a hard failure rather than a quiet omission.
     """
@@ -442,11 +446,53 @@ def build(
                 "transfer_type": 2,  # 2 = a minimum time is required
                 "min_transfer_time": minutes * 60,
                 "lokal_source": "transfer_times.csv" if name in overrides else "default",
+                "lokal_walk_metres": "",
+                "lokal_hops": "",
             }
         )
+    report.count("write", "transfers_same_station", len(tr_rows))
+
+    # Phase 2 footpaths: walking connections between DIFFERENT nearby stations,
+    # derived from the OSM walk graph by pipeline/build_footpaths.py. They are
+    # read from a cached file rather than computed here because deriving them
+    # needs a road-network download; the GTFS build stays fast and offline.
+    known_ids = {stop_id_for(n) for n in resolved}
+    footpaths = load_footpaths(footpaths_path)
+    if not footpaths:
+        report.warn(
+            "write",
+            "no_footpaths_available",
+            "data/derived/footpaths.csv is missing; transfers.txt has "
+            "same-station times only. Run `make footpaths`.",
+        )
+    for fp in footpaths:
+        a, b = fp["from_stop_id"], fp["to_stop_id"]
+        if a not in known_ids or b not in known_ids:
+            # A footpath to a stop this feed does not contain means the two
+            # artifacts are out of step; that must not pass silently.
+            report.error(
+                "write",
+                "footpath_references_unknown_stop",
+                f"{a} -> {b} but the feed has no such stop; rebuild footpaths",
+            )
+            continue
+        tr_rows.append(
+            {
+                "from_stop_id": a,
+                "to_stop_id": b,
+                "transfer_type": 2,
+                "min_transfer_time": int(fp["walk_seconds"]),
+                "lokal_source": "footpath",
+                "lokal_walk_metres": fp["walk_metres"],
+                "lokal_hops": fp["hops"],
+            }
+        )
+    report.count("write", "transfers_footpath", len(footpaths))
+
     n = _write(
         out_dir / "transfers.txt",
-        ["from_stop_id", "to_stop_id", "transfer_type", "min_transfer_time", "lokal_source"],
+        ["from_stop_id", "to_stop_id", "transfer_type", "min_transfer_time",
+         "lokal_source", "lokal_walk_metres", "lokal_hops"],
         tr_rows,
     )
     report.count("write", "transfers", n)
@@ -488,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=sources.GTFS_DIR, help="output directory")
     ap.add_argument("--suggest-aliases", action="store_true",
                     help="print alias candidates for any unmatched station")
+    ap.add_argument("--footpaths", type=Path, default=None,
+                    help="footpaths CSV to merge into transfers.txt")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -497,7 +545,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        report = build(args.out, args.force, args.suggest_aliases)
+        report = build(args.out, args.force, args.suggest_aliases,
+                       footpaths_path=args.footpaths)
     except download.FetchError as exc:
         log.error("%s", exc)
         return 2
