@@ -1,0 +1,310 @@
+"""Station name matching: Mobond timetable names <-> OpenStreetMap names.
+
+WHY this module is conservative by design:
+the timetable spells stations its own way ("MAHALAKSHMI", "GTB NAGAR",
+"CSMT") while OSM uses other spellings ("Mahalaxmi", "Guru Tegh Bahadur
+Nagar", "Mumbai CSMT"). Getting one of these wrong does not produce an error --
+it produces a station in the wrong place and journeys that are quietly absurd.
+
+So the rule is: deterministic normalisation does the easy work, a
+hand-verified `aliases.csv` does the rest, and fuzzy matching may only ever
+*suggest* a candidate for a human to approve. There is no automatic fuzzy
+merge anywhere in this pipeline.
+"""
+from __future__ import annotations
+
+import csv
+import difflib
+import logging
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+log = logging.getLogger("lokal.pipeline.names")
+
+PIPELINE_DIR = Path(__file__).resolve().parents[1]
+ALIASES_CSV = PIPELINE_DIR / "aliases.csv"
+
+#: How far an OSM node may sit from where we believe a station is before we
+#: refuse to trust the match. During investigation the worst genuine
+#: disagreement across 122 stations was 232 m, so 400 m is a generous ceiling
+#: that still rejects a match to the wrong station (nearest neighbours on these
+#: lines are ~350 m apart at the very tightest).
+MAX_MATCH_METRES = 400.0
+
+#: Words that carry no identity and only get in the way of comparison.
+_NOISE = re.compile(r"\b(RAILWAY|STATION|LOCAL|SUBURBAN)\b")
+_JUNCTION = re.compile(r"\b(JUNCTION|JN)\b")
+_LINE_SUFFIX = re.compile(r"\((WESTERN|HARBOUR|CENTRAL|TRANS[- ]HARBOUR)\s*LINE\)")
+_NON_ALNUM = re.compile(r"[^A-Z0-9]+")
+
+
+def normalise(name: str) -> str:
+    """Collapse a station name to a comparison key.
+
+    Deliberately boring and reversible in the head: uppercase, drop
+    apostrophes, fold "Junction"/"Jn" together, strip an OSM line-disambiguation
+    suffix, reduce punctuation to single spaces.
+
+    >>> normalise("King's Circle")
+    'KINGS CIRCLE'
+    >>> normalise("Diva Junction") == normalise("DIVA JN")
+    True
+    >>> normalise("Jogeshwari (Western Line)")
+    'JOGESHWARI'
+    """
+    s = name.upper().replace("'", "").replace("`", "")
+    s = _LINE_SUFFIX.sub(" ", s)
+    s = _JUNCTION.sub("JN", s)
+    s = _NOISE.sub(" ", s)
+    s = _NON_ALNUM.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def haversine_m(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Great-circle distance in metres between (lat, lon) pairs."""
+    radius = 6371000.0
+    lat1, lat2 = math.radians(a[0]), math.radians(b[0])
+    dlat = lat2 - lat1
+    dlon = math.radians(b[1] - a[1])
+    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 2 * radius * math.asin(math.sqrt(h))
+
+
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
+    """Read a CSV whose leading `#` lines are comments.
+
+    The hand-maintained data files (aliases.csv, transfer_times.csv) document
+    their own provenance in comments at the top. csv.DictReader would take the
+    first comment line as the header, so comments are stripped first.
+    """
+    if not path.exists():
+        return []
+    lines = [
+        ln for ln in path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    return list(csv.DictReader(lines))
+
+
+@dataclass(frozen=True)
+class Alias:
+    timetable_name: str
+    osm_name: str
+    note: str
+
+
+def load_aliases(path: Path | None = None) -> dict[str, str]:
+    """Load hand-verified aliases -> {normalised timetable name: OSM name}.
+
+    The file is the human sign-off record. Every row was checked by eye against
+    the coordinate distance printed by `suggest_aliases`.
+    """
+    path = path or ALIASES_CSV
+    out: dict[str, str] = {}
+    if not path.exists():
+        log.warning("no aliases file at %s", path)
+        return out
+    for row in read_csv_rows(path):
+        tt = (row.get("timetable_name") or "").strip()
+        osm = (row.get("osm_name") or "").strip()
+        if not tt or not osm:
+            continue
+        out[normalise(tt)] = osm
+    log.info("loaded %d station aliases from %s", len(out), path)
+    return out
+
+
+def load_manual_coords(path: Path | None = None) -> dict[str, tuple[float, float]]:
+    """Load last-resort hand-entered coordinates from aliases.csv.
+
+    Only for a station OpenStreetMap does not have. Each row carries its own
+    provenance note in the file.
+    """
+    path = path or ALIASES_CSV
+    out: dict[str, tuple[float, float]] = {}
+    for row in read_csv_rows(path or ALIASES_CSV):
+        name = (row.get("timetable_name") or "").strip()
+        lat, lon = (row.get("manual_lat") or "").strip(), (row.get("manual_lon") or "").strip()
+        if not name or not lat or not lon:
+            continue
+        try:
+            out[name] = (float(lat), float(lon))
+        except ValueError:
+            log.warning("aliases.csv: bad manual coordinate for %s", name)
+    if out:
+        log.info("loaded %d manual coordinate(s): %s", len(out), ", ".join(sorted(out)))
+    return out
+
+
+@dataclass
+class OsmStation:
+    name: str
+    lat: float
+    lon: float
+    railway: str
+
+    @property
+    def pos(self) -> tuple[float, float]:
+        return (self.lat, self.lon)
+
+
+def load_osm_stations(path: Path) -> list[OsmStation]:
+    """Read an Overpass JSON dump into station features.
+
+    `way` elements carry a `center`; `node` elements carry lat/lon directly.
+    `railway=proposed` and `subway_entrance` are dropped -- a proposed station
+    has no trains and an entrance is not a stop.
+    """
+    import json
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    out: list[OsmStation] = []
+    for el in data.get("elements", []):
+        tags = el.get("tags") or {}
+        name = tags.get("name")
+        railway = tags.get("railway", "")
+        if not name or railway in ("proposed", "subway_entrance", "construction"):
+            continue
+        if el.get("type") == "node":
+            lat, lon = el.get("lat"), el.get("lon")
+        else:
+            centre = el.get("center") or {}
+            lat, lon = centre.get("lat"), centre.get("lon")
+        if lat is None or lon is None:
+            continue
+        out.append(OsmStation(name=name, lat=float(lat), lon=float(lon), railway=railway))
+    log.info("loaded %d usable OSM station features from %s", len(out), path)
+    return out
+
+
+@dataclass
+class MatchResult:
+    """Outcome of resolving one timetable station to a coordinate."""
+
+    timetable_name: str
+    lat: float
+    lon: float
+    source: str  # "osm_exact" | "osm_alias" | "manual"
+    osm_name: str = ""
+    distance_from_reference_m: float | None = None
+
+
+def match_stations(
+    timetable_names: list[str],
+    osm: list[OsmStation],
+    reference_coords: dict[str, tuple[float, float]],
+    aliases: dict[str, str],
+    manual_coords: dict[str, tuple[float, float]] | None = None,
+    report=None,
+) -> tuple[dict[str, MatchResult], list[str]]:
+    """Resolve every timetable station name to a coordinate.
+
+    Resolution order, most trustworthy first:
+      1. an exact match on the normalised name,
+      2. a hand-verified alias from aliases.csv,
+      3. a manual coordinate from aliases.csv (for stations OSM lacks).
+
+    `reference_coords` are the source's own coordinates. They are NOT used as
+    output -- they are the sanity check that an OSM match is in the right place
+    and that two different stations did not resolve to the same node.
+
+    Returns (resolved, unresolved_names). Unresolved names are returned, never
+    guessed; the caller decides whether that fails the build.
+    """
+    by_norm: dict[str, list[OsmStation]] = {}
+    for st in osm:
+        by_norm.setdefault(normalise(st.name), []).append(st)
+
+    manual_coords = manual_coords or {}
+    resolved: dict[str, MatchResult] = {}
+    unresolved: list[str] = []
+
+    for name in timetable_names:
+        key = normalise(name)
+        ref = reference_coords.get(name)
+
+        candidates = by_norm.get(key)
+        source = "osm_exact"
+        if not candidates:
+            alias_target = aliases.get(key)
+            if alias_target:
+                candidates = by_norm.get(normalise(alias_target))
+                source = "osm_alias"
+
+        if candidates:
+            # More than one node can share a name (separate Western/Harbour
+            # nodes for Jogeshwari, for instance). Pick the one nearest the
+            # reference point; with no reference, take the first deterministically.
+            if ref:
+                chosen = min(candidates, key=lambda s: haversine_m(ref, s.pos))
+                dist = haversine_m(ref, chosen.pos)
+            else:
+                chosen = sorted(candidates, key=lambda s: (s.name, s.lat, s.lon))[0]
+                dist = None
+
+            if dist is not None and dist > MAX_MATCH_METRES:
+                # Name says yes, geography says no. Refuse rather than place a
+                # station in the wrong suburb.
+                if report:
+                    report.error(
+                        "match",
+                        "osm_match_too_far",
+                        f"{name} matched OSM '{chosen.name}' but they are {dist:.0f} m "
+                        f"apart (limit {MAX_MATCH_METRES:.0f} m)",
+                    )
+                unresolved.append(name)
+                continue
+
+            resolved[name] = MatchResult(
+                timetable_name=name,
+                lat=chosen.lat,
+                lon=chosen.lon,
+                source=source,
+                osm_name=chosen.name,
+                distance_from_reference_m=dist,
+            )
+            if report:
+                report.count("match", source)
+            continue
+
+        if name in manual_coords:
+            lat, lon = manual_coords[name]
+            resolved[name] = MatchResult(
+                timetable_name=name, lat=lat, lon=lon, source="manual"
+            )
+            if report:
+                report.count("match", "manual")
+            continue
+
+        unresolved.append(name)
+
+    return resolved, unresolved
+
+
+def suggest_aliases(
+    unresolved: list[str],
+    osm: list[OsmStation],
+    reference_coords: dict[str, tuple[float, float]],
+    limit: int = 3,
+) -> dict[str, list[tuple[str, float, float]]]:
+    """For each unresolved station, propose OSM candidates for HUMAN review.
+
+    Ranked by distance from the reference coordinate, with a name-similarity
+    score alongside. This output is printed for you to copy into aliases.csv;
+    nothing here is applied automatically.
+
+    Returns {timetable_name: [(osm_name, distance_m, name_similarity), ...]}.
+    """
+    out: dict[str, list[tuple[str, float, float]]] = {}
+    for name in unresolved:
+        ref = reference_coords.get(name)
+        scored: list[tuple[str, float, float]] = []
+        for st in osm:
+            dist = haversine_m(ref, st.pos) if ref else float("inf")
+            sim = difflib.SequenceMatcher(None, normalise(name), normalise(st.name)).ratio()
+            scored.append((st.name, dist, sim))
+        scored.sort(key=lambda t: (t[1], -t[2]))
+        out[name] = scored[:limit]
+    return out

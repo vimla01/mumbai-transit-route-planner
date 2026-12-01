@@ -1,0 +1,32 @@
+# Minimum transfer time at a station, in minutes.
+#
+# WHAT THIS IS: how long it takes to get off one train and onto another at the
+# same station. At a shared-name interchange such as Dadar (Western + Central)
+# this is the ONLY thing that models the interchange, because the data gives a
+# single coordinate for the station -- there is no walkable path between the
+# two halves to compute. See docs/DATA_SOURCES.md §4.3.
+#
+# PROVENANCE: these are ESTIMATES, not measured or sourced figures. They come
+# from the scale of each interchange (number of platforms, whether changing
+# lines means crossing a foot overbridge or just the platform) and should be
+# replaced with measured values if a better source appears. They are in a data
+# file, not in code, precisely so they can be corrected without a rebuild of
+# anything but the feed.
+#
+# Stations absent from this file get default_transfer_minutes from the build.
+#
+station,minutes,note
+DADAR,8,"Western and Central platforms are separate station halves joined by a crowded FOB"
+KURLA,7,Central <-> Harbour via FOB; very heavy footfall
+THANE,7,Central <-> Trans-Harbour; long platforms and a wide FOB
+ANDHERI,6,Western <-> Harbour; Harbour platforms are at the far end
+CSMT,5,Central <-> Harbour terminus; adjacent platform groups
+VADALA ROAD,5,Harbour branch junction
+BANDRA,5,Western <-> Harbour
+GOREGAON,5,Western <-> Harbour
+MAHIM JN,5,Western <-> Harbour
+PANVEL,6,Harbour <-> Trans-Harbour <-> outstation
+NERUL,5,Harbour <-> Trans-Harbour <-> Uran
+BELAPUR CBD,5,Harbour <-> Trans-Harbour <-> Uran
+VASHI,5,Harbour <-> Trans-Harbour
+KALYAN,6,Central main <-> Karjat/Kasara branches

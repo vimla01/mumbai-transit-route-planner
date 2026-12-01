@@ -1,0 +1,13 @@
+# Phase 1 (GTFS build) deliberately runs on the Python standard library only:
+# zipfile/struct for the binary source, csv for GTFS output, urllib for fetching.
+# At ~55k stop_times the transforms are simple joins and sorts; pandas would add
+# a heavy dependency without making the code clearer or faster. See
+# docs/ARCHITECTURE.md "Why no pandas in Phase 1".
+#
+# Phase 2 (footpaths) genuinely needs a graph + geospatial stack:
+# osmnx>=2.0
+# networkx>=3.3
+# shapely>=2.0
+#
+# Optional, for third-party GTFS validation:
+# gtfs-kit>=10.0

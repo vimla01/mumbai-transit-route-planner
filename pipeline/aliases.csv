@@ -1,0 +1,31 @@
+# Hand-verified station name aliases: timetable spelling -> OpenStreetMap name.
+#
+# Every row below was checked against the straight-line distance between the
+# timetable's own reference coordinate and the OSM node (the `verified_m`
+# column). Fuzzy matching only ever SUGGESTED these; each one was eyeballed
+# before being written here. Nothing in the pipeline adds rows automatically.
+#
+# To regenerate suggestions for anything unmatched:
+#     make suggest-aliases
+#
+# manual_lat/manual_lon are a last resort for a station OpenStreetMap does not
+# have. They are a single factual location, recorded with its source.
+#
+timetable_name,osm_name,manual_lat,manual_lon,verified_m,note
+BELAPUR CBD,CBD Belapur,,,5,word order differs
+SHEMATIKHAR,Ranjanpada,,,6,"OSM uses the newer name Ranjanpada; same location"
+MANASAROVAR,Mansarovar,,,7,spelling
+URAN,Uran City,,,8,OSM appends City
+BAMANDONGRI,Baman-Dongri,,,11,hyphenation
+SEAWOOD DARAVE KARAVE,Seawoods,,,21,"OSM uses the short form; timetable keeps the full Seawoods-Darave-Karave"
+NERAL,Neral NG,,,21,"co-located with the narrow-gauge Matheran platform; same station complex"
+TILAKNAGAR,Tilak Nagar,,,22,spacing
+MAHALAKSHMI,Mahalaxmi,,,27,"ksh/x transliteration"
+UMROLI ROAD,Umroli,,,30,OSM omits Road
+ULHAS NAGAR,Ulhasnagar,,,33,spacing
+GTB NAGAR,Guru Tegh Bahadur Nagar,,,34,timetable abbreviates
+VAITARANA,Vaitarna,,,55,spelling
+CHUNABHATTI,Chuna Bhatti,,,55,spacing
+KALYAN,Kalyan Junction,,,90,OSM appends Junction
+CSMT,Mumbai CSMT,,,112,OSM prefixes Mumbai
+GAVHAN,,18.9390661,73.0177371,,"not present in OSM (new Nerul-Uran line station); coordinate from mumbaidb all_stations_lat_lon.csv, sanity-checked as lying between Kharkopar and Shematikhar"

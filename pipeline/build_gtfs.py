@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Build a GTFS feed for the Mumbai suburban network.
+
+    python3 -m pipeline.build_gtfs [--force] [--suggest-aliases] [--out DIR]
+
+Pipeline shape (each stage is independently testable):
+
+    fetch -> decode -> assemble trips -> resolve stations -> validate -> write
+
+Output is versioned plain files in data/gtfs/. The Go engine reads only those,
+so updating a timetable never requires touching Go code.
+
+DESIGN NOTES
+------------
+Stops are STATION-level: one stop per station name, 123 of them. The source
+gives a single coordinate per station even where two lines meet (Dadar Western
+and Dadar Central are one point), so modelling per-line platforms would mean
+inventing coordinates. Interchanges are therefore expressed as a minimum
+transfer time at the stop (transfers.txt, type 2) rather than as a walkable
+path. See docs/DATA_SOURCES.md §4.3.
+
+Routes are line x service class: W-SLOW, W-FAST, C-SEMI_FAST, and so on,
+because a fast local genuinely serves a different stop set from a slow one.
+Note that trips on one GTFS route still vary in their halts ("F-Adh" calls at
+Andheri, plain "F" does not), so the Go loader must group trips into RAPTOR
+routes by identical stop sequence rather than trusting route_id. That is a
+Phase 3 concern, flagged in docs/ARCHITECTURE.md.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import logging
+import re
+import sys
+from pathlib import Path
+
+from .clean import names as names_mod
+from .clean.trips import Trip, build_line_trips, join_through_services, validate_trips
+from .fetch import download, sources
+from .mumbaidb import SUBURBAN_LINES, decode_all, read_station_coordinates
+from .report import RunReport
+
+log = logging.getLogger("lokal.pipeline.build")
+
+AGENCY_ID = "IR-MUMBAI-SUBURBAN"
+ROUTE_TYPE_RAIL = 2
+
+#: Default minimum transfer time where transfer_times.csv has no entry.
+DEFAULT_TRANSFER_MINUTES = 4
+
+#: How far an OSM coordinate may sit from the source's own reference
+#: coordinate before we treat it as a mismatch rather than a rounding
+#: difference. Measured worst case during investigation was 232 m.
+COORD_DISAGREEMENT_WARN_M = 250.0
+COORD_DISAGREEMENT_FAIL_M = 600.0
+
+
+def gtfs_time(minutes: int) -> str:
+    """Minutes since midnight -> GTFS HH:MM:SS, hours past 23 allowed.
+
+    >>> gtfs_time(540)
+    '09:00:00'
+    >>> gtfs_time(1540)
+    '25:40:00'
+    """
+    return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
+
+
+def stop_id_for(station_name: str) -> str:
+    """Stable, readable stop_id. Readability matters: these ids show up in
+    router logs and in every debugging session.
+
+    >>> stop_id_for("MAHIM JN")
+    'MAHIM_JN'
+    >>> stop_id_for("SEAWOOD DARAVE KARAVE")
+    'SEAWOOD_DARAVE_KARAVE'
+    """
+    return re.sub(r"[^A-Z0-9]+", "_", station_name.upper()).strip("_")
+
+
+def load_transfer_minutes(path: Path) -> dict[str, int]:
+    """Read per-station minimum transfer times (minutes)."""
+    out: dict[str, int] = {}
+    for row in names_mod.read_csv_rows(path):
+        station = (row.get("station") or "").strip()
+        value = (row.get("minutes") or "").strip()
+        if not station or not value:
+            continue
+        try:
+            out[station] = int(value)
+        except ValueError:
+            log.warning("transfer_times.csv: bad minutes for %s: %r", station, value)
+    return out
+
+
+def _write(path: Path, header: list[str], rows: list[dict]) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=header, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    return len(rows)
+
+
+def _service_id(trip: Trip) -> str:
+    """Which calendar service a trip belongs to.
+
+    Phase 1 emits NO Sunday service. The source has one dataset whose only
+    day information is free text like "Not on Sunday"; a Sunday timetable
+    derived by subtraction would look plausible and be wrong, because the
+    railways publish a genuinely different Sunday schedule. A Sunday query
+    returning nothing is the honest answer. See docs/DATA_SOURCES.md §7.3.
+    """
+    return "MON_SAT" if trip.attrs.runs_saturday else "MON_FRI"
+
+
+def build(out_dir: Path, force: bool, suggest: bool) -> RunReport:
+    report = RunReport()
+
+    # ---- fetch ---------------------------------------------------------
+    zip_path = download.fetch_mumbaidb(force=force)
+    osm_path = download.fetch_osm_stations(force=force)
+
+    # ---- decode --------------------------------------------------------
+    lines, version = decode_all(zip_path, report)
+    import zipfile
+
+    with zipfile.ZipFile(zip_path) as zf:
+        reference_coords = read_station_coordinates(zf)
+    report.count("decode", "reference_coordinates_available", len(reference_coords))
+
+    # ---- assemble trips ------------------------------------------------
+    all_trips: list[Trip] = []
+    for code, line in lines.items():
+        trips = build_line_trips(line, report)
+        report.count("trips", f"{code}_trips_before_join", len(trips))
+        all_trips.extend(trips)
+    report.count("trips", "trips_before_join", len(all_trips))
+
+    all_trips = join_through_services(all_trips, report)
+    report.count("trips", "trips_after_join", len(all_trips))
+    report.count(
+        "trips", "trips_crossing_midnight", sum(1 for t in all_trips if t.crosses_midnight)
+    )
+    validate_trips(all_trips, report)
+
+    # ---- resolve stations ----------------------------------------------
+    # Only stations that actually have a trip calling at them become stops; an
+    # orphan stop would otherwise sit in the feed forever.
+    served: set[str] = {s.station for t in all_trips for s in t.stops}
+    lines_by_station: dict[str, set[str]] = {}
+    for t in all_trips:
+        for s in t.stops:
+            lines_by_station.setdefault(s.station, set()).update(t.lines_served)
+    report.count("match", "stations_served_by_a_trip", len(served))
+
+    osm_stations = names_mod.load_osm_stations(osm_path)
+    aliases = names_mod.load_aliases()
+    manual = names_mod.load_manual_coords()
+    resolved, unresolved = names_mod.match_stations(
+        sorted(served), osm_stations, reference_coords, aliases, manual, report
+    )
+
+    if unresolved:
+        for name in unresolved:
+            report.error(
+                "match",
+                "station_has_no_coordinate",
+                f"{name} could not be matched to OSM and has no manual coordinate",
+            )
+        if suggest:
+            print("\n--- alias suggestions (for human review; nothing applied) ---")
+            for name, cands in names_mod.suggest_aliases(
+                unresolved, osm_stations, reference_coords
+            ).items():
+                print(f"\n{name}")
+                for osm_name, dist, sim in cands:
+                    print(f"    {osm_name:<40} {dist:8.0f} m   name similarity {sim:.2f}")
+            print("\nAdd the correct rows to pipeline/aliases.csv, then rebuild.\n")
+
+    # Cross-check OSM geometry against the source's own coordinates. This is
+    # what keeps a wrong alias from quietly relocating a station.
+    for name, m in resolved.items():
+        d = m.distance_from_reference_m
+        if d is None:
+            report.warn("match", "no_reference_coordinate", name)
+        elif d >= COORD_DISAGREEMENT_FAIL_M:
+            report.error(
+                "match", "coordinate_disagreement",
+                f"{name}: OSM '{m.osm_name}' is {d:.0f} m from the reference point",
+            )
+        elif d >= COORD_DISAGREEMENT_WARN_M:
+            report.warn(
+                "match", "coordinate_disagreement",
+                f"{name}: OSM '{m.osm_name}' is {d:.0f} m from the reference point",
+            )
+
+    # Two stations resolving to one point means an alias is wrong.
+    by_point: dict[tuple[float, float], list[str]] = {}
+    for name, m in resolved.items():
+        by_point.setdefault((round(m.lat, 6), round(m.lon, 6)), []).append(name)
+    for point, group in by_point.items():
+        if len(group) > 1:
+            report.error(
+                "match", "stations_share_a_coordinate", f"{sorted(group)} all at {point}"
+            )
+
+    # ---- write ---------------------------------------------------------
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    _write(
+        out_dir / "agency.txt",
+        ["agency_id", "agency_name", "agency_url", "agency_timezone", "agency_lang"],
+        [
+            {
+                "agency_id": AGENCY_ID,
+                "agency_name": "Mumbai Suburban Railway (unofficial feed)",
+                "agency_url": "https://indianrailways.gov.in/",
+                "agency_timezone": "Asia/Kolkata",
+                "agency_lang": "en",
+            }
+        ],
+    )
+
+    stop_rows = []
+    for name in sorted(resolved):
+        m = resolved[name]
+        stop_rows.append(
+            {
+                "stop_id": stop_id_for(name),
+                "stop_name": name.title(),
+                "stop_lat": f"{m.lat:.6f}",
+                "stop_lon": f"{m.lon:.6f}",
+                "location_type": 0,
+                "timezone": "Asia/Kolkata",
+                # extensions, useful to the router and to debugging
+                "lokal_source_name": name,
+                "lokal_coord_source": m.source,
+                "lokal_osm_name": m.osm_name,
+                "lokal_lines": "|".join(sorted(lines_by_station.get(name, ()))),
+            }
+        )
+    n = _write(
+        out_dir / "stops.txt",
+        [
+            "stop_id", "stop_name", "stop_lat", "stop_lon", "location_type",
+            "timezone", "lokal_source_name", "lokal_coord_source",
+            "lokal_osm_name", "lokal_lines",
+        ],
+        stop_rows,
+    )
+    report.count("write", "stops", n)
+
+    # routes: line x service class, only those actually used
+    used_routes: dict[str, dict] = {}
+    for t in all_trips:
+        rid = f"{t.line_code}-{t.attrs.service_class.upper()}"
+        used_routes.setdefault(
+            rid,
+            {
+                "route_id": rid,
+                "agency_id": AGENCY_ID,
+                "route_short_name": f"{t.line_code} {t.attrs.service_class.replace('_', '-')}",
+                "route_long_name": f"{SUBURBAN_LINES.get(t.line_code, t.line_code)} "
+                                   f"({t.attrs.service_class.replace('_', '-')})",
+                "route_type": ROUTE_TYPE_RAIL,
+            },
+        )
+    n = _write(
+        out_dir / "routes.txt",
+        ["route_id", "agency_id", "route_short_name", "route_long_name", "route_type"],
+        [used_routes[k] for k in sorted(used_routes)],
+    )
+    report.count("write", "routes", n)
+
+    # calendar: weekday only, deliberately no Sunday service
+    try:
+        start = dt.datetime.strptime(version, "%Y%m%d").date()
+    except ValueError:
+        start = dt.date.today()
+        report.warn(
+            "write", "unparseable_source_version",
+            f"version.txt={version!r}; feed_start_date set to today instead",
+        )
+    end = start + dt.timedelta(days=365)
+    cal_rows = [
+        {
+            "service_id": "MON_FRI", "monday": 1, "tuesday": 1, "wednesday": 1,
+            "thursday": 1, "friday": 1, "saturday": 0, "sunday": 0,
+            "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"),
+        },
+        {
+            "service_id": "MON_SAT", "monday": 1, "tuesday": 1, "wednesday": 1,
+            "thursday": 1, "friday": 1, "saturday": 1, "sunday": 0,
+            "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d"),
+        },
+    ]
+    _write(
+        out_dir / "calendar.txt",
+        ["service_id", "monday", "tuesday", "wednesday", "thursday", "friday",
+         "saturday", "sunday", "start_date", "end_date"],
+        cal_rows,
+    )
+    report.count("write", "calendar_services", len(cal_rows))
+
+    # trips + stop_times
+    trip_rows, st_rows = [], []
+    for t in sorted(all_trips, key=lambda x: (x.line_code, x.departure, x.trip_id)):
+        rid = f"{t.line_code}-{t.attrs.service_class.upper()}"
+        # direction_id: 0 = along increasing station index on the owning line.
+        direction = 0 if t.stops[-1].station_idx >= t.stops[0].station_idx else 1
+        trip_rows.append(
+            {
+                "route_id": rid,
+                "service_id": _service_id(t),
+                "trip_id": t.trip_id,
+                "trip_headsign": t.destination.title(),
+                "direction_id": direction,
+                # extensions the router and UI use
+                "lokal_train_number": t.train_number,
+                "lokal_service_class": t.attrs.service_class,
+                "lokal_is_ac": int(t.attrs.is_ac),
+                "lokal_is_ladies_special": int(t.attrs.is_ladies_special),
+                "lokal_car_count": t.attrs.car_count or "",
+                "lokal_holiday_sensitive": int(t.attrs.holiday_sensitive),
+                "lokal_through_running": int(t.attrs.through_running),
+                "lokal_lines": "|".join(t.lines_served),
+                "lokal_pattern_raw": t.service_pattern_raw,
+                "lokal_note_raw": t.note_raw,
+            }
+        )
+        for i, s in enumerate(t.stops, start=1):
+            # Suburban locals have negligible dwell and the source records one
+            # time per call, so arrival == departure. Stated, not hidden.
+            clock = gtfs_time(s.minutes)
+            st_rows.append(
+                {
+                    "trip_id": t.trip_id,
+                    "arrival_time": clock,
+                    "departure_time": clock,
+                    "stop_id": stop_id_for(s.station),
+                    "stop_sequence": i,
+                    "lokal_platform": s.platform,
+                    "lokal_platform_side": s.side,
+                }
+            )
+    n = _write(
+        out_dir / "trips.txt",
+        ["route_id", "service_id", "trip_id", "trip_headsign", "direction_id",
+         "lokal_train_number", "lokal_service_class", "lokal_is_ac",
+         "lokal_is_ladies_special", "lokal_car_count", "lokal_holiday_sensitive",
+         "lokal_through_running", "lokal_lines", "lokal_pattern_raw", "lokal_note_raw"],
+        trip_rows,
+    )
+    report.count("write", "trips", n)
+    n = _write(
+        out_dir / "stop_times.txt",
+        ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence",
+         "lokal_platform", "lokal_platform_side"],
+        st_rows,
+    )
+    report.count("write", "stop_times", n)
+
+    # transfers: minimum change time at every stop (type 2, same stop).
+    # Phase 2 appends station-to-station footpaths to this file.
+    overrides = load_transfer_minutes(Path(__file__).parent / "transfer_times.csv")
+    unknown = set(overrides) - set(resolved)
+    for name in sorted(unknown):
+        report.warn(
+            "write", "transfer_time_for_unknown_station",
+            f"transfer_times.csv lists {name}, which is not a stop in this feed",
+        )
+    tr_rows = []
+    for name in sorted(resolved):
+        minutes = overrides.get(name, DEFAULT_TRANSFER_MINUTES)
+        sid = stop_id_for(name)
+        tr_rows.append(
+            {
+                "from_stop_id": sid,
+                "to_stop_id": sid,
+                "transfer_type": 2,  # 2 = a minimum time is required
+                "min_transfer_time": minutes * 60,
+                "lokal_source": "transfer_times.csv" if name in overrides else "default",
+            }
+        )
+    n = _write(
+        out_dir / "transfers.txt",
+        ["from_stop_id", "to_stop_id", "transfer_type", "min_transfer_time", "lokal_source"],
+        tr_rows,
+    )
+    report.count("write", "transfers", n)
+
+    _write(
+        out_dir / "feed_info.txt",
+        ["feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_version",
+         "feed_start_date", "feed_end_date"],
+        [
+            {
+                "feed_publisher_name": "Lokal (unofficial, educational)",
+                "feed_publisher_url": "https://github.com/",
+                "feed_lang": "en",
+                "feed_version": version,
+                "feed_start_date": start.strftime("%Y%m%d"),
+                "feed_end_date": end.strftime("%Y%m%d"),
+            }
+        ],
+    )
+
+    # cross-feed referential integrity: every stop_times row points at a stop
+    stop_ids = {r["stop_id"] for r in stop_rows}
+    trip_ids = {r["trip_id"] for r in trip_rows}
+    for r in st_rows:
+        if r["stop_id"] not in stop_ids:
+            report.error("validate", "stop_times_orphan_stop", r["stop_id"])
+        if r["trip_id"] not in trip_ids:
+            report.error("validate", "stop_times_orphan_trip", r["trip_id"])
+    for r in trip_rows:
+        if r["route_id"] not in used_routes:
+            report.error("validate", "trip_orphan_route", r["route_id"])
+
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Build the Lokal GTFS feed.")
+    ap.add_argument("--force", action="store_true", help="re-download raw sources")
+    ap.add_argument("--out", type=Path, default=sources.GTFS_DIR, help="output directory")
+    ap.add_argument("--suggest-aliases", action="store_true",
+                    help="print alias candidates for any unmatched station")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)-7s %(name)s: %(message)s",
+    )
+
+    try:
+        report = build(args.out, args.force, args.suggest_aliases)
+    except download.FetchError as exc:
+        log.error("%s", exc)
+        return 2
+
+    text = report.render()
+    print(text)
+    (args.out / "BUILD_REPORT.txt").write_text(text + "\n", encoding="utf-8")
+    (args.out / "BUILD_REPORT.json").write_text(report.to_json() + "\n", encoding="utf-8")
+
+    if not report.ok:
+        log.error("build FAILED with %d error(s); see the report above", len(report.errors))
+        return 1
+    log.info("GTFS feed written to %s", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
