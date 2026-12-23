@@ -262,3 +262,121 @@ make allocation, not routing, the dominant cost in Phase 6's benchmark, so a
 `Searcher` owns reusable buffers. A `Searcher` is **not** safe for concurrent
 use; the `Feed` behind it is read-only after `Load` returns. Phase 5 therefore
 keeps one shared `Feed` and a `sync.Pool` of `Searcher`s.
+
+---
+
+# Phase 4 — first and last mile
+
+```
+pipeline/build_walk_graph.py   OSM walk network  -> data/gtfs/walk_{nodes,edges}.txt
+router/internal/spatial/       uniform grid nearest-neighbour index
+router/internal/walk/          walk graph + A* + Dijkstra
+router/internal/plan/          address -> stations -> RAPTOR -> address
+```
+
+## Why a second walk-graph artifact
+
+Phase 2 needed walking routes only *between stations*, so it downloaded eight
+small clusters around the station pairs close enough to matter. Phase 4 routes
+from an arbitrary address, so it needs the network everywhere a journey might
+start. `build_walk_graph.py` exports the union of 1.5 km buffers around all 123
+stations — 644 km², fetched as 11 cached batches so a timeout costs one batch
+rather than the run.
+
+It is a bounded area on purpose. The network stretches 150 km from Churchgate
+to Dahanu and Khopoli, and its *bounding box* is mostly sea, forest and the
+Western Ghats; buffering the stations themselves asks Overpass for the corridor
+that actually exists.
+
+## Caches declare how they were made
+
+Each downloaded batch is stored with a sidecar `batch_NN.meta.json` recording
+the cache format version, the buffer radius and the station list it covers. A
+cached batch is used only when all three still match; otherwise it is
+re-downloaded.
+
+This exists because of a specific failure. Fixing the MultiPolygon bug made
+batches 00–05 correct, while 06–10 were served from caches written by the
+broken code, so the export merged five good batches with five that covered a
+third of their area. Nothing errored — it surfaced only because a later
+validation gate noticed 68 stations had no walk network within 400 m. A cache
+keyed on *inputs* but not on the *code that produced it* will do that again.
+
+`--adopt-cache` stamps an existing cache as current without re-downloading. It
+is a migration tool for a cache verified some other way, and it warns on every
+batch it touches, because trusting an unverified cache is the thing this
+mechanism exists to stop.
+
+## Why a grid rather than a k-d tree
+
+Either would work. The grid wins twice here. The points are violently
+non-uniform — 123 stations strung along lines, or ~100,000 walk nodes dense in
+the city and sparse beyond — and a grid degrades by having empty cells, where a
+k-d tree's balancing buys little. And the query that matters is "k nearest
+within a radius", which a grid answers by expanding rings of cells: a ring at
+distance *r* is at least `(r-1) * cellSize` away, so once that bound exceeds
+both the radius and the k-th best distance, no later ring can hold anything
+closer and the search provably stops.
+
+Distances are haversine metres throughout. Comparing in degrees would be wrong
+by about 6% in longitude at Mumbai's latitude — enough to pick the wrong
+station.
+
+## A*'s heuristic, and the invariant it needs
+
+The heuristic is the great-circle distance to the target. It is admissible
+because a street's stored length is measured along its geometry, which can
+never be shorter than the chord between its endpoints. Then
+`h(u) <= straight(u,v) + h(v) <= w(u,v) + h(v)` by the triangle inequality,
+which is exactly the consistency A* requires.
+
+That precondition is invisible, so the loader now **enforces** it: an edge
+shorter than its own straight line is rejected at load. A synthetic test
+fixture violated it and A* duly returned paths about 0.1 m too long while still
+claiming optimality — a wrong answer that no amount of staring at the search
+would have revealed.
+
+A* and plain Dijkstra deliberately **share one relaxation loop**, differing
+only in whether `h` is added. Keeping both is for measuring what the heuristic
+buys, and separate implementations would also be measuring the difference
+between two pieces of code.
+
+## Why walk to several stations
+
+The nearest station is frequently the wrong one. An address between Parel and
+Lower Parel is a few hundred metres from both, but one is on the Central line
+and the other on the Western, so which is better depends entirely on the
+destination. So every nearby station is handed to RAPTOR with its own walking
+offset, and the search decides.
+
+This is `Query.From` / `Query.To`: multi-source initialisation inside RAPTOR
+rather than a wrapper around it. Running one search per candidate would give
+the same answer but do *k* times the work, and would break target pruning —
+each search would prune against its own destination arrival instead of the best
+found across all of them.
+
+Candidates are narrowed by straight-line distance first, which is a lower bound
+on walking distance and therefore cannot discard a station that would have
+qualified. Each survivor then gets a real A* search, because Phase 2 measured
+walking detours of up to 3.2× where a rail corridor has to be crossed.
+
+## The change-time rule, generalised
+
+`gtfs.Feed.ChangeTime(stop, origin)` charges nothing at a single origin.
+Multi-source needs a *set* of change-free stops, so `raptor.Searcher` has its
+own `changeTime` over a `zeroChange` bitmap. For a stop-to-stop query that set
+holds exactly the origin, so the two agree exactly — which is what keeps the
+Phase 3 correctness oracle comparing like with like. The oracle still passes
+unchanged after the refactor, which is the evidence that it does.
+
+Arriving on foot from the street counts as change-free: the access walk is
+modelled explicitly, and a traveller walking in from the road has not yet begun
+a transfer.
+
+## Walking the whole way
+
+If the two addresses are close, the answer is "walk", not "take two trains to
+go 400 metres". The planner runs one A* between the snapped origin and
+destination and offers it when it is under `MaxDirectWalkMetres` (2.5 km by
+default). It then Pareto-filters every option on (arrival time, trips), so a
+walk that beats the train survives and one that does not is dropped.

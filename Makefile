@@ -47,6 +47,28 @@ footpaths: venv ## Derive walking transfers from the OSM walk graph (slow: downl
 footpaths-dry: ## Show footpath clusters and graph sizes without downloading
 	$(PYTHON) -m pipeline.build_footpaths --dry-run
 
+.PHONY: walkgraph
+walkgraph: venv ## Export the OSM walking network for the engine (slow: downloads)
+	$(VPY) -m pipeline.build_walk_graph
+
+.PHONY: walkgraph-adopt
+walkgraph-adopt: ## Stamp existing walk-graph caches as current (migration only)
+	$(VPY) -m pipeline.build_walk_graph --adopt-cache
+
+.PHONY: walkgraph-dry
+walkgraph-dry: ## Show walk graph batches and area without downloading
+	$(VPY) -m pipeline.build_walk_graph --dry-run
+
+.PHONY: door
+door: ## Door-to-door query: make door FROM=19.028,72.837 TO=18.934,72.827
+	cd $(ROUTER) && $(GO) run ./cmd/lokal -feed ../data/gtfs \
+	  -from-at $(or $(FROM),19.0280,72.8370) -to-at $(or $(TO),18.9340,72.8270) \
+	  -depart $(or $(AT),09:00) -day $(or $(DAY),weekday)
+
+.PHONY: bench-walk
+bench-walk: ## Benchmark A* against plain Dijkstra on the walking network
+	cd $(ROUTER) && $(GO) test ./internal/walk/ -run XXX -bench . -benchmem
+
 .PHONY: suggest-aliases
 suggest-aliases: ## Build, printing alias candidates for any unmatched station
 	$(PYTHON) -m pipeline.build_gtfs --suggest-aliases

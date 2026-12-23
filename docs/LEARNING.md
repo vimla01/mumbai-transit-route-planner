@@ -409,3 +409,145 @@ otherwise allocation, not routing, dominates the benchmark.
   over-estimating) is what preserves optimality
 - Multi-source RAPTOR initialisation: feeding several k-nearest stations in as
   initial arrivals, each with its own walking offset
+
+---
+
+# Phase 4 — first and last mile
+
+## Concepts
+
+### Nearest-neighbour search, and why a grid can be exact
+A uniform grid buckets points by cell. To find the k nearest to a query, scan
+the query's cell, then the ring of cells around it, then the next ring. The
+termination argument is the whole trick: anything in ring *r* is at least
+`(r-1) * cellSize` metres away, so once that lower bound exceeds both the search
+radius and the current k-th best distance, no later ring can contain anything
+closer. That makes the result **exact**, not approximate — a distinction worth
+being able to state, because grid-based search is often assumed to be a
+heuristic.
+
+### A* and admissibility
+A* orders its queue by `f(n) = g(n) + h(n)`, where `g` is the distance walked
+so far and `h` is an estimate of what remains. It returns the true shortest
+path only while `h` never over-estimates (admissible); for a graph search where
+nodes are settled once, you also want consistency,
+`h(u) <= w(u,v) + h(v)`.
+
+Great-circle distance to the target satisfies both, because a street's length
+is measured along its shape and so is at least the chord between its ends.
+Then the triangle inequality gives consistency directly. Over-estimate and A*
+gets faster and sometimes wrong — which is exactly what happened here when a
+test fixture contained a 2 km "street" between points 5.5 km apart.
+
+### Multi-source and multi-target search
+The textbook RAPTOR starts from one stop. Address-to-address needs several
+starting stations, each reachable at a different time, and several finishing
+stations, each a different walk from the door. Both generalise cleanly:
+sources become round-0 labels at `departure + walk`, and targets contribute
+`arrival + walk` when deciding what counts as having arrived. One search
+handles the lot, which matters because target pruning needs a single bound
+across all of them.
+
+### Lower bounds do double duty
+Straight-line distance is a lower bound on walking distance. In Phase 2 that
+made the candidate-pair filter provably lossless. In Phase 4 it narrows access
+stations before any routing, and it is the A* heuristic. The same property,
+three jobs — worth recognising when it appears.
+
+## The mistakes worth remembering
+
+**A download that silently fetched a third of what it asked for.** Stations are
+batched by latitude, so one batch spans several lines and its 1.5 km buffers
+form a *MultiPolygon* of disjoint blobs — Jogeshwari on the Western line and
+Rabale on the Trans-Harbour are 20 km apart. `osmnx.graph_from_polygon` fetched
+only one blob of each MultiPolygon. No error, no warning: 11 batches downloaded
+"successfully", 37,000 nodes landed on disk, and Goregaon had no walkable street
+within 3.4 km.
+
+What caught it was a validation gate, not the download: the exporter checks
+that every station has walk network within 400 m, and 68 stations failed. Two
+things to take from that. First, **a successful HTTP request is not a
+successful download** — the only thing that proves you got the data is checking
+the data. Second, my first explanation was wrong: I assumed the connected
+components were the problem (I had wrongly kept only the largest, which was a
+real but separate bug) and fixed that before measuring where the nodes actually
+were. Measuring the merged graph's coverage directly took one query and would
+have pointed straight at it.
+
+**A test fixture that was physically impossible.** To test A* against Dijkstra
+on non-geometric edge lengths, I added random links of 2–5 km between lattice
+nodes that were up to 5.5 km apart. Some edges were therefore *shorter than the
+straight line between their own endpoints*, which made the haversine heuristic
+inadmissible, and A* returned a path 0.1 m longer than Dijkstra's.
+
+My first instinct was that A* had a bug. It did not: the data was impossible.
+The right fix was not to loosen the comparison but to **make the precondition
+explicit** — the walk-graph loader now rejects any edge shorter than its own
+chord, with the reasoning in a comment. An assumption the correctness of an
+algorithm rests on should be enforced by the code that loads the data, not left
+in the author's head.
+
+## Likely interview questions
+
+**How do you find the nearest station to a point, and why not just scan all of them?**
+At 123 stations a linear scan is genuinely fine and I would not pretend
+otherwise. The index earns its place on the walking network, which has ~100,000
+nodes and gets snapped on every request. A uniform grid of 500 m cells answers
+"k nearest within a radius" by expanding rings and stopping when the next ring
+cannot contain anything closer, which is exact rather than approximate.
+
+**Why a grid instead of a k-d tree?**
+Mostly because the termination proof is three lines and the points are very
+non-uniform, so a grid just has empty cells where a k-d tree's balancing buys
+little. A k-d tree would also be a reasonable answer; what I would not accept
+is an approximate structure here, because picking the wrong access station
+changes the journey.
+
+**What makes A* correct, and how would you know if it were not?**
+The heuristic must never over-estimate the remaining distance. Great-circle
+distance qualifies because a street is at least as long as the chord between
+its ends. I know it holds because A* is cross-checked against plain Dijkstra on
+the same graph: same answers, fewer nodes settled. On the real network that is
+3.4× fewer nodes and 3.6× less time, with the same distances to the micrometre.
+
+**Why consider several stations rather than the nearest?**
+Because proximity and usefulness are different things. An address between Parel
+and Lower Parel is metres from both, but they are on different lines, so which
+is better depends on where you are going. Handing RAPTOR all of them with their
+walking offsets lets the search decide, and since they go into one search it
+costs almost nothing over a single source.
+
+**Doesn't multi-source RAPTOR break target pruning?**
+It would if you ran one search per candidate — each would prune against its own
+destination arrival instead of the best across all of them. Doing it inside the
+search keeps one bound: the minimum over targets of (best arrival at that
+station + its egress walk).
+
+**How do you avoid recomputing the walk graph for every request?**
+It is loaded once and is read-only, like the feed. The per-request cost is
+snapping two points and a handful of A* searches. The searcher's scratch arrays
+are reused across queries using generation stamps rather than clearing 100,000
+entries — the benchmark reports zero allocations per operation, which is how I
+know.
+
+**Your walk graph has several disconnected components. Is that a bug?**
+No, and assuming otherwise was a bug of its own. The buffered area covers
+150 km from Churchgate to Dahanu, and consecutive outer stations are 20 km
+apart, so a 1.5 km buffer leaves real gaps. You genuinely cannot walk from
+Dahanu to Churchgate, and A* reporting "unreachable" is correct. What must be
+excluded is a tiny orphan fragment such as a stranded footway, because a
+station snapping onto one would look routable and go nowhere — so components
+below 25 nodes are dropped and every station is then checked to be within
+400 m of a kept node.
+
+**What happens if someone asks for a journey from the middle of the sea?**
+It errors with the distance to the nearest walkable street. The planner refuses
+to snap further than 500 m, because a silent snap would relocate the journey
+and return a confident answer to a question nobody asked.
+
+## Read before Phase 5
+
+- `net/http` handler patterns and `chi` routing
+- `context` deadlines, and propagating a request timeout into a search loop
+- `sync.Pool` for per-request scratch over shared read-only state
+- `log/slog` structured logging, and what belongs in a request log line

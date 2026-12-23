@@ -68,6 +68,31 @@ Correctness is established by a cross-check, not by self-assertion: 1,000
 seeded random queries must give RAPTOR the same earliest arrival as the
 independently written time-dependent Dijkstra (`make oracle`).
 
+## What Phase 4 produces
+
+Door-to-door routing from any coordinate, not just station to station:
+
+| | |
+|---|---|
+| spatial index | uniform grid, exact k-nearest-within-radius by ring expansion |
+| walk graph | OSM pedestrian network around every station, as flat CSR arrays |
+| A\* | haversine heuristic; cross-checked against plain Dijkstra on the same graph |
+| multi-source RAPTOR | every nearby station fed in as a round-0 label with its own walking offset |
+
+```
+$ make door FROM=19.0280,72.8370 TO=18.9340,72.8270
+
+option 1: depart 09:00:00, arrive ...
+    walk   origin -> DADAR
+    train  DADAR -> CHURCHGATE
+    walk   CHURCHGATE -> destination
+```
+
+The nearest station is often the wrong one — an address between Parel and
+Lower Parel is metres from both, but they are on different lines. So every
+station within reach is handed to RAPTOR with its real walking time and the
+search picks.
+
 ## Quickstart
 
 Phase 1 needs only Python 3.12+ and the standard library; Phase 2 adds osmnx
@@ -78,9 +103,12 @@ make fetch      # download raw sources into data/raw/
 make gtfs       # build the feed into data/gtfs/
 make footpaths  # derive walking transfers (needs the venv; downloads OSM)
 make gtfs       # rebuild so transfers.txt picks the footpaths up
-make test       # 134 Python + 57 Go tests
+make walkgraph  # export the OSM walking network (slow: downloads)
+make test       # Python + Go test suites
 make route      # route Andheri -> CSMT and cross-check against the oracle
 make oracle     # 1000 seeded queries: RAPTOR vs TD-Dijkstra
+make door       # door-to-door routing between two coordinates
+make bench-walk # A* vs Dijkstra on the walking network
 make report     # show the build's coverage + problem report
 ```
 
