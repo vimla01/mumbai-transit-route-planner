@@ -380,3 +380,78 @@ go 400 metres". The planner runs one A* between the snapped origin and
 destination and offers it when it is under `MaxDirectWalkMetres` (2.5 km by
 default). It then Pareto-filters every option on (arrival time, trips), so a
 walk that beats the train survives and one that does not is dropped.
+
+---
+
+# Phase 5 — the HTTP API
+
+```
+router/internal/api/     chi router, handlers, middleware, error shapes
+router/cmd/lokal         -serve runs the API; without it, the same binary
+                         answers a single query on the command line
+```
+
+Standard library plus chi, as specified. One binary serves both modes because
+they load exactly the same network; a separate server command would duplicate
+the loading and the flags for nothing.
+
+## Endpoints
+
+| | |
+|---|---|
+| `GET /health` | feed version and what is loaded — stops, trips, RAPTOR routes, walk nodes |
+| `GET /stops` | every station with coordinates |
+| `GET /route` | `from`, `to`, `depart`, `day`, optional `k` and `max_walk` |
+
+`from` and `to` accept **either** `lat,lng` or a stop id. The front end will
+send coordinates; a human testing by hand wants to type `ANDHERI`. Naming a
+station is not the same as sending its coordinate: a named stop short-circuits
+the first/last-mile search entirely, so `from=ANDHERI&to=CSMT` returns one ride
+leg rather than a ride bracketed by two zero-length street walks.
+
+## Status codes mean different things
+
+- **400** the request is malformed — a bad time, an unknown day, `k` out of range.
+- **404** a stop id that does not exist, or an endpoint that does not exist.
+- **422** the request parsed but the network cannot serve it: a coordinate more
+  than 500 m from any walkable street.
+- **504** the search did not finish inside the request timeout.
+- **200 with an empty list** a valid question with no answer — no train on a
+  Sunday, say. Nothing was wrong with the request, so it is not an error, and
+  the body carries a `note` explaining the emptiness rather than leaving the
+  client to guess.
+
+Error bodies carry a stable `code` alongside the human `message`. Clients
+branch on the code; the message may be reworded without breaking them. Every
+error echoes the `request_id` that also appears in the log line and the
+`X-Request-Id` header, so a user can quote one token back and we can find the
+request.
+
+## Concurrency
+
+The feed and the walking network are immutable once loaded, so every request
+shares one `Planner` with no lock. The mutable scratch — RAPTOR's rounds ×
+stops arrays and the walk searcher's ~100,000-node distance array — lives in
+searchers drawn from `sync.Pool`s inside the planner. Allocating those per
+request would make the garbage collector, not the routing, the thing the
+server spends its time on.
+
+`TestConcurrentRequests` fires 64 overlapping requests across both modes and
+runs under `-race`; that is what backs the claim rather than the structure
+merely looking safe.
+
+## Timeouts and cancellation
+
+`http.TimeoutHandler` bounds every route, so a slow client cannot hold a pooled
+searcher indefinitely. The planner checks `ctx.Err()` between stages but not
+inside the search loops: a whole plan on this network is well under a
+millisecond, so polling the context per relaxed edge would cost more than it
+could ever save. A caller that cancels gets an answer at the next stage
+boundary. That is a deliberate trade, and it would need revisiting if the
+graph grew by an order of magnitude.
+
+## CORS is off unless asked for
+
+The API is read-only, but a wide-open CORS policy is still a decision rather
+than a default. `-cors http://localhost:5173` turns it on for exactly one
+origin, which is what Phase 7's dev server needs.

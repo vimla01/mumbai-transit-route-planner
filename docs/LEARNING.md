@@ -551,3 +551,94 @@ and return a confident answer to a question nobody asked.
 - `context` deadlines, and propagating a request timeout into a search loop
 - `sync.Pool` for per-request scratch over shared read-only state
 - `log/slog` structured logging, and what belongs in a request log line
+
+---
+
+# Phase 5 — the HTTP API
+
+## Concepts
+
+### What belongs in a status code
+A status code is a category, not a mood. The distinction that took thought
+here was 422 versus 200-with-nothing. A coordinate in the Arabian Sea parsed
+fine but cannot be served, so the request is unprocessable: 422. A Sunday
+query parses fine *and* is served fine — the answer is simply that no train
+runs, which is information, not failure: 200 with an empty list and a note.
+Returning 404 for "no route found" is a common habit and it is wrong; nothing
+was missing.
+
+### Error codes are an API contract, messages are not
+Clients branch on `error.code`. Once shipped, a code cannot change without
+breaking them, so codes are few and stable (`invalid_parameter`,
+`unknown_stop`, `outside_coverage`, `timeout`). The human `message` is free to
+be reworded. Keeping them in separate fields is what makes that possible.
+
+### Read-only state plus pooled scratch
+The pattern worth remembering: separate what is *immutable after load* from
+what is *mutable per request*. The feed and walk graph are the former, so every
+goroutine shares one copy with no lock. Searchers are the latter, so they come
+from a `sync.Pool`. Get that split right and the concurrency story is one
+sentence; get it wrong and you reach for mutexes around things that never
+change.
+
+### Graceful shutdown
+`srv.Shutdown(ctx)` stops accepting new connections and lets in-flight requests
+finish. Without it, a redeploy cuts responses off mid-body, and the client sees
+a truncated JSON document rather than an error it can retry.
+
+## The thing I got wrong first
+
+**Resolving a station to its coordinate and routing from there.** It looks
+equivalent — Andheri *is* a point — but the planner then snapped that point to
+the street network, charged the snap distance as a walk, and bracketed the
+journey with two zero-length walking legs. `from=ANDHERI&to=CSMT` returned
+three legs where it should return one.
+
+The fix was a type: `plan.Endpoint` is either a `Point` or a `Stop`, and a
+named stop short-circuits the first/last-mile search instead of going through
+it. Worth noticing that the bug was invisible in the planner's own tests,
+which only ever passed coordinates; it appeared the moment the API offered a
+second way to say where you are.
+
+## Likely interview questions
+
+**How do you keep a routing engine safe under concurrent requests?**
+By splitting state. The feed and walking network are built once at startup and
+never written again, so any number of goroutines read them without
+synchronisation. Everything mutable — the round labels, the distance arrays —
+lives in a searcher that comes from a `sync.Pool` and goes back when the
+request ends. There is no mutex anywhere in the request path, and a `-race`
+test with 64 overlapping requests is what backs that rather than the design
+merely looking right.
+
+**Why pool the searchers instead of allocating per request?**
+A walk searcher owns an array sized to the graph, about 100,000 float64s, and
+a RAPTOR searcher owns rounds × stops. Allocating those per request puts
+hundreds of kilobytes of garbage per query on the heap, and the benchmark
+would then be measuring the allocator. Pooling makes the steady-state
+allocation per request effectively zero.
+
+**A client asks for a route on a Sunday and there are no trains. What do you return?**
+200 with an empty journey list and a note explaining why. The request was
+well-formed and the server answered it correctly; "no trains run" is the
+answer. I reserve 4xx for requests I cannot act on — a malformed time, an
+unknown stop, a coordinate outside the walking network.
+
+**How would a user report a bug in a specific request?**
+Every response carries an `X-Request-Id`, every error body repeats it, and the
+structured log line for that request is keyed on it. They quote the token and
+we find the exact request with its parameters, status and duration.
+
+**Your timeout does not interrupt the search. Is that a problem?**
+Not at this size, and I would rather state the limitation than pretend
+otherwise. A full door-to-door plan here is well under a millisecond, so the
+context is checked between stages rather than inside the relaxation loops —
+polling per edge would cost more than it could save. `http.TimeoutHandler`
+still bounds the response, so a client always gets an answer. If the graph grew
+by an order of magnitude I would push cancellation into the loops.
+
+## Read before Phase 6
+
+- `testing.B`, `b.ReportMetric`, and why `-benchmem` matters for this engine
+- percentile latency from a sample, and why p95 is reported rather than a mean
+- how to state machine specs so a benchmark number means something later

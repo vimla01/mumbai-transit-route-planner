@@ -65,6 +65,16 @@ door: ## Door-to-door query: make door FROM=19.028,72.837 TO=18.934,72.827
 	  -from-at $(or $(FROM),19.0280,72.8370) -to-at $(or $(TO),18.9340,72.8270) \
 	  -depart $(or $(AT),09:00) -day $(or $(DAY),weekday)
 
+.PHONY: serve
+serve: ## Run the REST API: make serve ADDR=:8080 CORS=http://localhost:5173
+	cd $(ROUTER) && $(GO) run ./cmd/lokal -serve -feed ../data/gtfs \
+	  -addr $(or $(ADDR),:8080) -cors "$(CORS)" -v
+
+.PHONY: api-smoke
+api-smoke: ## Curl the running API (needs `make serve` in another shell)
+	@curl -sS localhost$(or $(ADDR),:8080)/health | head -c 400; echo
+	@curl -sS "localhost$(or $(ADDR),:8080)/route?from=ANDHERI&to=CSMT&depart=09:00" | head -c 900; echo
+
 .PHONY: bench-walk
 bench-walk: ## Benchmark A* against plain Dijkstra on the walking network
 	cd $(ROUTER) && $(GO) test ./internal/walk/ -run XXX -bench . -benchmem

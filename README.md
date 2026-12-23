@@ -93,6 +93,25 @@ Lower Parel is metres from both, but they are on different lines. So every
 station within reach is handed to RAPTOR with its real walking time and the
 search picks.
 
+## What Phase 5 produces
+
+A read-only JSON API over the same engine (`make serve`):
+
+```
+GET /health                                   what is loaded
+GET /stops                                    every station
+GET /route?from=&to=&depart=&day=             Pareto journeys, door to door
+```
+
+`from` and `to` take either `lat,lng` or a stop id, so the front end can send
+coordinates while a human types `ANDHERI`. Errors carry a stable `code`, a
+human `message` and the `request_id` that also appears in the logs. A valid
+query with no answer is a 200 with an empty list and a note, not a 404.
+
+The feed and walking network are immutable after load, so one `Planner` is
+shared across all requests with no lock; per-request scratch comes from
+`sync.Pool`. A `-race` test fires 64 overlapping requests to back that.
+
 ## Quickstart
 
 Phase 1 needs only Python 3.12+ and the standard library; Phase 2 adds osmnx
@@ -109,6 +128,7 @@ make route      # route Andheri -> CSMT and cross-check against the oracle
 make oracle     # 1000 seeded queries: RAPTOR vs TD-Dijkstra
 make door       # door-to-door routing between two coordinates
 make bench-walk # A* vs Dijkstra on the walking network
+make serve      # run the REST API on :8080
 make report     # show the build's coverage + problem report
 ```
 
