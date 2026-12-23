@@ -5,18 +5,25 @@
 //
 //	lokal -from ANDHERI -to CSMT -depart 09:00 -day weekday
 //	lokal -from-at 19.0280,72.8370 -to-at 18.9340,72.8270 -depart 09:00
+//	lokal -serve -addr :8080
 //	lokal -stops
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
+	"lokal/internal/api"
 	"lokal/internal/gtfs"
 	"lokal/internal/plan"
 	"lokal/internal/raptor"
@@ -38,6 +45,10 @@ func main() {
 		kAccess = flag.Int("k", plan.DefaultMaxAccessStations, "candidate stations per end")
 		maxWalk = flag.Float64("max-walk", plan.DefaultMaxAccessMetres, "longest street walk, metres")
 		oracle  = flag.Bool("oracle", false, "also run time-dependent Dijkstra and compare")
+		serve   = flag.Bool("serve", false, "run the HTTP API instead of a one-off query")
+		addr    = flag.String("addr", ":8080", "address to listen on with -serve")
+		cors    = flag.String("cors", "", "allow this browser origin (empty disables CORS)")
+		timeout = flag.Duration("timeout", api.DefaultTimeout, "per-request timeout with -serve")
 		verbose = flag.Bool("v", false, "verbose logging")
 	)
 	flag.Parse()
@@ -52,6 +63,11 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: loading feed from %s: %v\n", *feedDir, err)
 		os.Exit(1)
+	}
+
+	if *serve {
+		runServer(feed, *feedDir, *addr, *cors, *timeout, log)
+		return
 	}
 
 	if *list {
@@ -231,7 +247,7 @@ func runDoorToDoor(
 		os.Exit(2)
 	}
 
-	journeys, stats, err := planner.Plan(origin, dest, departAt, day, plan.Options{
+	journeys, stats, err := planner.Plan(context.Background(), plan.AtPoint(origin), plan.AtPoint(dest), departAt, day, plan.Options{
 		MaxAccessStations: k,
 		MaxAccessMetres:   maxWalkM,
 		MaxRounds:         rounds,
@@ -298,4 +314,50 @@ func parsePoint(s string) (plan.Point, error) {
 		return plan.Point{}, fmt.Errorf("%.5f,%.5f is not a valid coordinate", lat, lon)
 	}
 	return plan.Point{Lat: lat, Lon: lon}, nil
+}
+
+// runServer loads the walking network and serves the HTTP API until the
+// process is asked to stop.
+func runServer(feed *gtfs.Feed, feedDir, addr, cors string, timeout time.Duration, log *slog.Logger) {
+	graph, err := walk.Load(feedDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	planner, err := plan.NewPlanner(feed, graph)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: api.NewServer(planner, log, api.Options{RequestTimeout: timeout, CORSOrigin: cors}).Handler(),
+		// Guards against a slow or stuck client holding a connection open.
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	// Shut down on SIGINT/SIGTERM so in-flight requests finish rather than
+	// being cut off mid-response.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		log.Info("shutting down")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Error("graceful shutdown failed", "error", err)
+		}
+	}()
+
+	log.Info("listening",
+		"addr", addr, "feed_version", feed.FeedVersion,
+		"stops", feed.NumStops(), "walk_nodes", graph.NumNodes())
+	fmt.Printf("lokal listening on %s  (GET /health, /stops, /route)\n", addr)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 }

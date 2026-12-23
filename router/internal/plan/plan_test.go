@@ -1,6 +1,7 @@
 package plan_test
 
 import (
+	"context"
 	"testing"
 
 	"lokal/internal/feedtest"
@@ -56,7 +57,7 @@ func TestAddressToAddressUsesAccessTrainEgress(t *testing.T) {
 	from := plan.Point{Lat: 19.000, Lon: 72.809}
 	to := plan.Point{Lat: 19.036, Lon: 72.809}
 
-	journeys, stats, err := p.Plan(from, to, feedtest.MustTime(t, "08:30"), gtfs.Monday, plan.Options{})
+	journeys, stats, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "08:30"), gtfs.Monday, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +106,7 @@ func TestAccessWalkDelaysBoarding(t *testing.T) {
 	from := plan.Point{Lat: 19.000, Lon: 72.818} // two lattice steps out
 	to := plan.Point{Lat: 19.036, Lon: 72.800}
 
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "08:55"), gtfs.Monday,
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "08:55"), gtfs.Monday,
 		plan.Options{MaxAccessMetres: 3000})
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +134,7 @@ func TestDirectWalkOfferedForNearbyAddresses(t *testing.T) {
 	from := plan.Point{Lat: 19.000, Lon: 72.800}
 	to := plan.Point{Lat: 19.000, Lon: 72.809}
 
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "09:00"), gtfs.Monday, plan.Options{})
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "09:00"), gtfs.Monday, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +164,7 @@ func TestDirectWalkCanBeDisabled(t *testing.T) {
 	p, _ := twoStationNetwork(t)
 	from := plan.Point{Lat: 19.000, Lon: 72.800}
 	to := plan.Point{Lat: 19.000, Lon: 72.809}
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "09:00"), gtfs.Monday,
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "09:00"), gtfs.Monday,
 		plan.Options{MaxDirectWalkMetres: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +182,7 @@ func TestNoStationWithinReach(t *testing.T) {
 	p, _ := twoStationNetwork(t)
 	from := plan.Point{Lat: 19.000, Lon: 72.818}
 	to := plan.Point{Lat: 19.036, Lon: 72.818}
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "08:00"), gtfs.Monday,
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "08:00"), gtfs.Monday,
 		plan.Options{MaxAccessMetres: 50, MaxDirectWalkMetres: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -195,10 +196,10 @@ func TestPointOffTheStreetNetworkIsAnError(t *testing.T) {
 	p, _ := twoStationNetwork(t)
 	far := plan.Point{Lat: 25.0, Lon: 80.0}
 	near := plan.Point{Lat: 19.000, Lon: 72.800}
-	if _, _, err := p.Plan(far, near, 0, gtfs.Monday, plan.Options{}); err == nil {
+	if _, _, err := p.Plan(context.Background(), plan.AtPoint(far), plan.AtPoint(near), 0, gtfs.Monday, plan.Options{}); err == nil {
 		t.Fatal("expected an error for an origin off the street network")
 	}
-	if _, _, err := p.Plan(near, far, 0, gtfs.Monday, plan.Options{}); err == nil {
+	if _, _, err := p.Plan(context.Background(), plan.AtPoint(near), plan.AtPoint(far), 0, gtfs.Monday, plan.Options{}); err == nil {
 		t.Fatal("expected an error for a destination off the street network")
 	}
 }
@@ -225,7 +226,7 @@ func TestPlannerPrefersTheUsefulStationNotTheNearest(t *testing.T) {
 	// Sit slightly closer to NEAR_USELESS.
 	from := plan.Point{Lat: 19.000, Lon: 72.8015}
 	to := plan.Point{Lat: 19.036, Lon: 72.809}
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "08:00"), gtfs.Monday,
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "08:00"), gtfs.Monday,
 		plan.Options{MaxAccessMetres: 3000})
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +256,7 @@ func TestJourneyTimesAddUp(t *testing.T) {
 	p, _ := twoStationNetwork(t)
 	from := plan.Point{Lat: 19.000, Lon: 72.809}
 	to := plan.Point{Lat: 19.036, Lon: 72.809}
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "08:00"), gtfs.Monday, plan.Options{})
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "08:00"), gtfs.Monday, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +293,7 @@ func TestParetoOptionsAreNotDominated(t *testing.T) {
 	p, _ := twoStationNetwork(t)
 	from := plan.Point{Lat: 19.000, Lon: 72.809}
 	to := plan.Point{Lat: 19.036, Lon: 72.809}
-	journeys, _, err := p.Plan(from, to, feedtest.MustTime(t, "08:00"), gtfs.Monday, plan.Options{})
+	journeys, _, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "08:00"), gtfs.Monday, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func TestRealNetworkAddressToAddress(t *testing.T) {
 	from := plan.Point{Lat: 19.0280, Lon: 72.8370}
 	to := plan.Point{Lat: 18.9340, Lon: 72.8270}
 
-	journeys, stats, err := p.Plan(from, to, feedtest.MustTime(t, "09:00"), gtfs.Monday, plan.Options{})
+	journeys, stats, err := p.Plan(context.Background(), plan.AtPoint(from), plan.AtPoint(to), feedtest.MustTime(t, "09:00"), gtfs.Monday, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

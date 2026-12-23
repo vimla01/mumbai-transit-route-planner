@@ -1,0 +1,148 @@
+// Package api serves the routing engine over HTTP.
+//
+//	GET /health                 liveness plus what is loaded
+//	GET /stops                  every station, with coordinates and lines
+//	GET /route?from=&to=&...    Pareto journeys, door to door
+//
+// CONCURRENCY: the feed and the walking network are read-only once loaded, so
+// every request shares one Planner. The mutable scratch lives in searchers
+// drawn from sync.Pools inside the Planner, which is why the server needs no
+// lock of its own.
+package api
+
+import (
+	"net/http"
+	"time"
+
+	"log/slog"
+
+	"github.com/go-chi/chi/v5"
+
+	"lokal/internal/plan"
+)
+
+// Options configures the server.
+type Options struct {
+	// RequestTimeout bounds a single request. Zero means DefaultTimeout.
+	RequestTimeout time.Duration
+	// CORSOrigin enables CORS for exactly this origin. Empty disables it.
+	CORSOrigin string
+	// MaxAccessStations and MaxAccessMetres cap what a client may ask for, so
+	// one request cannot make the server do unbounded first/last-mile work.
+	MaxAccessStations int
+	MaxAccessMetres   float64
+}
+
+// Defaults for Options.
+const (
+	DefaultTimeout           = 5 * time.Second
+	DefaultMaxAccessStations = 8
+	DefaultMaxAccessMetres   = 3000.0
+)
+
+func (o Options) withDefaults() Options {
+	if o.RequestTimeout <= 0 {
+		o.RequestTimeout = DefaultTimeout
+	}
+	if o.MaxAccessStations <= 0 {
+		o.MaxAccessStations = DefaultMaxAccessStations
+	}
+	if o.MaxAccessMetres <= 0 {
+		o.MaxAccessMetres = DefaultMaxAccessMetres
+	}
+	return o
+}
+
+// Server holds everything a request needs.
+type Server struct {
+	planner *plan.Planner
+	log     *slog.Logger
+	opt     Options
+}
+
+// NewServer builds a server over an already-loaded network.
+func NewServer(planner *plan.Planner, log *slog.Logger, opt Options) *Server {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &Server{planner: planner, log: log, opt: opt.withDefaults()}
+}
+
+// Handler returns the routed, wrapped HTTP handler.
+func (s *Server) Handler() http.Handler {
+	r := chi.NewRouter()
+	r.Use(withRequestID)
+	r.Use(withRecover(s.log))
+	r.Use(withLogging(s.log))
+	r.Use(withCORS(s.opt.CORSOrigin))
+	// A timeout here rather than per handler so every route gets one, and so
+	// a slow client cannot hold a searcher out of the pool indefinitely.
+	r.Use(func(next http.Handler) http.Handler {
+		return http.TimeoutHandler(next, s.opt.RequestTimeout, `{"error":{"code":"timeout","message":"request took too long"}}`)
+	})
+
+	r.Get("/health", s.handleHealth)
+	r.Get("/stops", s.handleStops)
+	r.Get("/route", s.handleRoute)
+
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		writeError(w, req, s.log, http.StatusNotFound, codeInvalidParameter,
+			"no such endpoint; try /health, /stops or /route", "")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, req *http.Request) {
+		writeError(w, req, s.log, http.StatusMethodNotAllowed, codeInvalidParameter,
+			"this endpoint is read-only; use GET", "")
+	})
+	return r
+}
+
+type healthResponse struct {
+	Status      string `json:"status"`
+	FeedVersion string `json:"feed_version"`
+	Stops       int    `json:"stops"`
+	Trips       int    `json:"trips"`
+	Routes      int    `json:"raptor_routes"`
+	WalkNodes   int    `json:"walk_nodes"`
+	WalkEdges   int    `json:"walk_edges"`
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	feed := s.planner.Feed()
+	graph := s.planner.Graph()
+	writeJSON(w, s.log, http.StatusOK, healthResponse{
+		Status:      "ok",
+		FeedVersion: feed.FeedVersion,
+		Stops:       feed.NumStops(),
+		Trips:       len(feed.Trips),
+		Routes:      len(feed.Routes),
+		WalkNodes:   graph.NumNodes(),
+		WalkEdges:   graph.NumEdges(),
+	})
+}
+
+type stopDTO struct {
+	ID    string   `json:"id"`
+	Name  string   `json:"name"`
+	Lat   float64  `json:"lat"`
+	Lon   float64  `json:"lon"`
+	Lines []string `json:"lines,omitempty"`
+}
+
+type stopsResponse struct {
+	Count int       `json:"count"`
+	Stops []stopDTO `json:"stops"`
+}
+
+func (s *Server) handleStops(w http.ResponseWriter, r *http.Request) {
+	feed := s.planner.Feed()
+	out := make([]stopDTO, 0, feed.NumStops())
+	for i := 0; i < feed.NumStops(); i++ {
+		out = append(out, stopDTO{
+			ID:   feed.StopIDs[i],
+			Name: feed.StopNames[i],
+			Lat:  feed.StopLat[i],
+			Lon:  feed.StopLon[i],
+		})
+	}
+	writeJSON(w, s.log, http.StatusOK, stopsResponse{Count: len(out), Stops: out})
+}

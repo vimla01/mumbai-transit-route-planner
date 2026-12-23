@@ -15,8 +15,10 @@
 package plan
 
 import (
+	"context"
 	"fmt"
 	"sort"
+	"sync"
 
 	"lokal/internal/gtfs"
 	"lokal/internal/raptor"
@@ -41,6 +43,31 @@ const (
 type Point struct {
 	Lat, Lon float64
 }
+
+// NoStop marks an Endpoint that is a bare coordinate.
+const NoStop gtfs.StopIdx = -1
+
+// Endpoint is where a journey begins or ends: either a street address, or a
+// named station.
+//
+// WHY THE DISTINCTION MATTERS: resolving a station to its coordinate and then
+// searching for nearby stations very nearly works, but it charges the walk
+// from the station's point to the street node it snapped to, and it can offer
+// a neighbouring station as the boarding point. Asking for ANDHERI should mean
+// Andheri, so a named stop short-circuits the first/last-mile search.
+type Endpoint struct {
+	Point Point
+	Stop  gtfs.StopIdx
+}
+
+// AtPoint is an endpoint at a coordinate.
+func AtPoint(p Point) Endpoint { return Endpoint{Point: p, Stop: NoStop} }
+
+// AtStop is an endpoint at a named station.
+func AtStop(s gtfs.StopIdx, p Point) Endpoint { return Endpoint{Point: p, Stop: s} }
+
+// IsStop reports whether this endpoint names a station.
+func (e Endpoint) IsStop() bool { return e.Stop != NoStop }
 
 // Options tunes the first and last mile.
 type Options struct {
@@ -110,8 +137,16 @@ type Stats struct {
 	Raptor           raptor.Stats
 }
 
-// Planner holds the loaded network. It is read-only and safe to share; each
-// call allocates its own searchers, so Phase 5 can pool them.
+// Planner holds the loaded network.
+//
+// It is safe for concurrent use. The feed and the walk graph are read-only
+// after loading, so any number of goroutines may share them; the mutable
+// scratch space lives in the searchers, which come from pools.
+//
+// WHY POOLS: a walk searcher owns arrays sized to the graph (~100,000 nodes),
+// and a RAPTOR searcher owns rounds x stops. Allocating those per request
+// would make the garbage collector, not the routing, the thing the server
+// spends its time on.
 type Planner struct {
 	feed  *gtfs.Feed
 	graph *walk.Graph
@@ -121,7 +156,34 @@ type Planner struct {
 	stopNode []int32
 	// stopSnapM[p] is how far stop p sits from that node.
 	stopSnapM []float64
+
+	walkPool   sync.Pool
+	raptorPool sync.Pool
 }
+
+// Feed exposes the loaded timetable, which is read-only.
+func (p *Planner) Feed() *gtfs.Feed { return p.feed }
+
+// Graph exposes the loaded walking network, which is read-only.
+func (p *Planner) Graph() *walk.Graph { return p.graph }
+
+func (p *Planner) borrowWalk() *walk.Searcher {
+	if s, ok := p.walkPool.Get().(*walk.Searcher); ok && s != nil {
+		return s
+	}
+	return walk.NewSearcher(p.graph)
+}
+
+func (p *Planner) returnWalk(s *walk.Searcher) { p.walkPool.Put(s) }
+
+func (p *Planner) borrowRaptor() *raptor.Searcher {
+	if s, ok := p.raptorPool.Get().(*raptor.Searcher); ok && s != nil {
+		return s
+	}
+	return raptor.NewSearcher(p.feed)
+}
+
+func (p *Planner) returnRaptor(s *raptor.Searcher) { p.raptorPool.Put(s) }
 
 // NewPlanner indexes the stops and snaps each one onto the walking network.
 //
@@ -160,24 +222,34 @@ func NewPlanner(feed *gtfs.Feed, graph *walk.Graph) (*Planner, error) {
 func (p *Planner) StopNode(s gtfs.StopIdx) int32 { return p.stopNode[s] }
 
 // Plan routes from one address to another.
-func (p *Planner) Plan(from, to Point, departure gtfs.Seconds, day gtfs.Day, opt Options) ([]Journey, Stats, error) {
+//
+// The context is checked between stages rather than inside the search loops.
+// On this network a whole plan is well under a millisecond, so polling the
+// context per relaxed edge would cost more than it could ever save; a caller
+// that cancels gets an answer at the next stage boundary.
+func (p *Planner) Plan(ctx context.Context, from, to Endpoint, departure gtfs.Seconds, day gtfs.Day, opt Options) ([]Journey, Stats, error) {
 	opt = opt.withDefaults()
 	var stats Stats
 
-	fromNode, fromSnap, ok := p.graph.Nearest(from.Lat, from.Lon, snapMaxMetres)
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+
+	fromNode, fromSnap, ok := p.graph.Nearest(from.Point.Lat, from.Point.Lon, snapMaxMetres)
 	if !ok {
 		return nil, stats, fmt.Errorf(
 			"origin %.5f,%.5f is more than %.0f m from any walkable street",
-			from.Lat, from.Lon, snapMaxMetres)
+			from.Point.Lat, from.Point.Lon, snapMaxMetres)
 	}
-	toNode, toSnap, ok := p.graph.Nearest(to.Lat, to.Lon, snapMaxMetres)
+	toNode, toSnap, ok := p.graph.Nearest(to.Point.Lat, to.Point.Lon, snapMaxMetres)
 	if !ok {
 		return nil, stats, fmt.Errorf(
 			"destination %.5f,%.5f is more than %.0f m from any walkable street",
-			to.Lat, to.Lon, snapMaxMetres)
+			to.Point.Lat, to.Point.Lon, snapMaxMetres)
 	}
 
-	ws := walk.NewSearcher(p.graph)
+	ws := p.borrowWalk()
+	defer p.returnWalk(ws)
 
 	access, aStats := p.reach(ws, from, fromNode, fromSnap, opt, false)
 	egress, eStats := p.reach(ws, to, toNode, toSnap, opt, true)
@@ -187,6 +259,11 @@ func (p *Planner) Plan(from, to Point, departure gtfs.Seconds, day gtfs.Day, opt
 	stats.WalkNodesSettled = aStats.settled + eStats.settled
 
 	var out []Journey
+
+	// Walking the whole way makes no sense between two named stations.
+	if from.IsStop() && to.IsStop() {
+		opt.MaxDirectWalkMetres = -1
+	}
 
 	// The whole journey on foot. Worth offering when the addresses are close:
 	// nobody wants to be told to take two trains to go 400 metres.
@@ -207,13 +284,19 @@ func (p *Planner) Plan(from, to Point, departure gtfs.Seconds, day gtfs.Day, opt
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+
 	if len(access) == 0 || len(egress) == 0 {
 		// No station within reach at one end. A direct walk may still have
 		// been found above, so this is not necessarily an error.
 		return out, stats, nil
 	}
 
-	res, err := raptor.NewSearcher(p.feed).Search(raptor.Query{
+	rs := p.borrowRaptor()
+	defer p.returnRaptor(rs)
+	res, err := rs.Search(raptor.Query{
 		From:      toAccess(access),
 		To:        toAccess(egress),
 		Departure: departure,
@@ -236,11 +319,13 @@ func (p *Planner) Plan(from, to Point, departure gtfs.Seconds, day gtfs.Day, opt
 			Transfers: tj.Transfers,
 			Trips:     tj.Trips,
 		}
-		if c, ok := accessByStop[tj.AccessStop]; ok {
+		// A zero-length access or egress means the caller named that station,
+		// so there is no street walk to report.
+		if c, ok := accessByStop[tj.AccessStop]; ok && c.seconds > 0 {
 			j.Access = &WalkLeg{Metres: c.metres, Seconds: c.seconds, Stop: c.stop}
 			j.WalkSeconds += c.seconds
 		}
-		if c, ok := egressByStop[tj.EgressStop]; ok {
+		if c, ok := egressByStop[tj.EgressStop]; ok && c.seconds > 0 {
 			j.Egress = &WalkLeg{Metres: c.metres, Seconds: c.seconds, Stop: c.stop}
 			j.WalkSeconds += c.seconds
 		}
@@ -273,11 +358,16 @@ type reachStats struct {
 // distance is what actually matters: Phase 2 measured detours of up to 3.2x
 // where a rail corridor has to be crossed.
 func (p *Planner) reach(
-	ws *walk.Searcher, point Point, node int32, snapM float64,
+	ws *walk.Searcher, endpoint Endpoint, node int32, snapM float64,
 	opt Options, reverse bool,
 ) ([]candidate, reachStats) {
 	var st reachStats
-	near := p.stopIndex.Nearest(point.Lat, point.Lon, opt.MaxAccessStations, opt.MaxAccessMetres)
+	// A named station is the answer: no searching, and no walk charged.
+	if endpoint.IsStop() {
+		return []candidate{{stop: endpoint.Stop}}, st
+	}
+	near := p.stopIndex.Nearest(endpoint.Point.Lat, endpoint.Point.Lon,
+		opt.MaxAccessStations, opt.MaxAccessMetres)
 	out := make([]candidate, 0, len(near))
 	for _, n := range near {
 		stop := gtfs.StopIdx(n.Index)
