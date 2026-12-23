@@ -131,6 +131,26 @@ plain Dijkstra on the street graph, wins at the median, and **loses at p95** —
 the haversine heuristic costs four trig calls per node where Dijkstra costs an
 addition. Fewer nodes explored is not the same as faster.
 
+## What Phase 7 produces
+
+A React + TypeScript + Leaflet front end in [web/](web/):
+
+- station search with prefix matching, or click the map / a station to set an end
+- departure time and day picker
+- Pareto alternatives labelled **Fastest** and **Fewest changes**, each with a
+  proportional ribbon of its legs in line colours
+- the journey drawn through its intermediate stations so it follows the
+  railway; walking legs dashed, change points ringed
+- intermediate stops listed per leg, times past midnight marked `+1`
+
+```bash
+make serve   # engine on :8080
+make web     # front end on :5173, proxying /api to the engine
+```
+
+The dev server proxies `/api`, so the browser sees one origin and the engine
+needs no CORS headers during development.
+
 ## Quickstart
 
 Phase 1 needs only Python 3.12+ and the standard library; Phase 2 adds osmnx

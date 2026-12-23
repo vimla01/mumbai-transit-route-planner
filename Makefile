@@ -75,6 +75,14 @@ api-smoke: ## Curl the running API (needs `make serve` in another shell)
 	@curl -sS localhost$(or $(ADDR),:8080)/health | head -c 400; echo
 	@curl -sS "localhost$(or $(ADDR),:8080)/route?from=ANDHERI&to=CSMT&depart=09:00" | head -c 900; echo
 
+.PHONY: web
+web: ## Run the frontend dev server (proxies /api to the engine)
+	cd web && npm install --no-audit --no-fund && npm run dev
+
+.PHONY: web-build
+web-build: ## Type-check and build the frontend into web/dist
+	cd web && npm install --no-audit --no-fund && npm run build
+
 .PHONY: bench
 bench: ## Measure the engine and write docs/BENCHMARKS.md
 	cd $(ROUTER) && $(GO) run ./bench -feed ../data/gtfs -n $(or $(N),1000) -out ../docs/BENCHMARKS.md

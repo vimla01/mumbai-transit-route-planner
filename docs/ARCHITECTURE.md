@@ -522,3 +522,66 @@ proportionally less and the arithmetic dominates.
 
 Fewer nodes explored is not the same as faster. That sentence is the whole
 reason this phase exists.
+
+---
+
+# Phase 7 — the frontend
+
+```
+web/src/lib/api.ts         typed client; mirrors the Go DTOs by hand
+web/src/lib/lines.ts       line colours, chosen for contrast and colour blindness
+web/src/components/        MapView (Leaflet), SearchPanel, JourneyList
+web/vite.config.ts         dev proxy /api -> the Go engine
+```
+
+React 18 + TypeScript + Vite + Leaflet, with OSM tiles. No UI framework, no
+state library: the whole app is one `App` component holding a dozen pieces of
+state, and reaching for Redux at that size would be ceremony.
+
+## Leaflet driven directly, not through a binding
+
+`react-leaflet` is the idiomatic choice and would have been reasonable. The
+map is driven directly instead: Leaflet owns its own DOM and mutates it
+imperatively, which is precisely what React exists to avoid, so a binding
+spends its effort reconciling the two and couples you to its support for your
+React version.
+
+The surface here is small — a tile layer, circle markers and polylines — so
+the map lives in a ref, is created once, and effects push changes into it.
+Each effect owns one `LayerGroup` and clears it on re-run, which is what stops
+repeated searches piling up stale polylines.
+
+## A dev proxy instead of CORS
+
+`vite.config.ts` proxies `/api` to `localhost:8080`, so the browser sees a
+single origin and the engine needs no CORS headers in development. CORS is
+still supported (`-cors`) for a deployment that serves the two from different
+hosts, but the default development path relaxes nothing.
+
+## Drawing a journey
+
+Ride legs are drawn through their intermediate stations rather than as a
+straight line between board and alight, so the route follows the railway
+instead of cutting across the city. The API returns intermediate stations as
+ids; the client already holds `/stops`, so it resolves them locally rather
+than the API repeating coordinates on every leg.
+
+Walking legs are dashed and grey; ride legs take their line's colour and are
+thicker. Every change point gets a ringed marker, because where you get off is
+the part of a journey people most need to find on a map.
+
+## Showing a Pareto set
+
+The engine returns options where none is beaten on both arrival time and
+number of changes. An unlabelled list leaves the user wondering why there is
+more than one, so the two ends of the trade-off are named — "Fastest" and
+"Fewest changes" — and each option carries a proportional ribbon of its legs
+in line colours, which makes "one long train" versus "two short ones" legible
+before reading any text.
+
+## Times past midnight
+
+GTFS times run past 24:00:00. Rendering `25:40:00` raw would confuse, and
+wrapping it silently to `01:40` would lose the fact that it is the next day.
+The client shows the wall-clock time with a marker, and journeys arriving
+after midnight carry a `+1`.

@@ -732,3 +732,76 @@ with a pool under contention. That needs k6 or vegeta against `make serve`.
 - Leaflet layers, polylines and fitBounds
 - debouncing user input against an HTTP API
 - rendering a Pareto set so "fastest" and "fewest changes" are both legible
+
+---
+
+# Phase 7 — the frontend
+
+## Concepts
+
+### Imperative libraries inside a declarative framework
+Leaflet owns a DOM subtree and mutates it. React wants to own the DOM and
+derive it from state. The standard reconciliation is a binding library; the
+alternative is to give the imperative library a `ref` it can own, create it
+once in an effect with an empty dependency list, and let other effects push
+changes in. The rule that makes the second approach work: **one effect owns
+one layer group and clears it on every re-run.** Forget the clear and
+repeated searches silently accumulate polylines.
+
+### Proxy beats CORS in development
+A dev-server proxy makes the browser see one origin, so no CORS headers are
+needed and nothing is relaxed to make development work. Keep CORS as an
+explicit, single-origin option for deployments that genuinely need it rather
+than as the default.
+
+### Pareto sets have to be explained, not just listed
+The engine returns options that are each best at something. Shown as a bare
+list they look like arbitrary duplicates. Naming the ends of the trade-off —
+"Fastest", "Fewest changes" — turns a confusing list into a choice.
+
+### Domain details leak all the way to the UI
+`25:40:00` is a correct GTFS time and a nonsense clock reading. The decision
+made back in Phase 1 — store times past midnight rather than wrapping them —
+reappears here as a rendering rule. A data convention chosen for the router's
+correctness still has to be translated for a human at the other end of the
+stack.
+
+## Likely interview questions
+
+**Why not react-leaflet?**
+It would have been a reasonable choice and I would not argue hard against it.
+I drove Leaflet directly because the surface is small — a tile layer, circle
+markers, polylines — and a binding's job is reconciling two models of the DOM,
+which is cost I did not need to pay, plus a dependency that has to track my
+React version. The pattern is a ref for the map, one effect to create it, and
+one effect per layer group that clears before redrawing.
+
+**How does the map avoid redrawing everything on each state change?**
+Separate effects with separate dependency arrays: stations redraw only when
+the station list changes, the journey only when the selection changes, the
+endpoint pins only when an endpoint moves. The map itself is created once.
+
+**How do you keep a slow response from overwriting a newer one?**
+Every search aborts the previous `AbortController` before starting. Without
+that, a slow query issued first can land after a fast one issued second and
+replace correct results with stale ones — a bug that only appears on a bad
+connection, which is exactly when the user is least forgiving.
+
+**How do you draw a train route that follows the railway?**
+The API returns each ride leg's intermediate stations as ids, and the client
+already holds the full station list from `/stops`, so it resolves them locally
+and draws a polyline through them. Sending coordinates on every leg would have
+made the route response substantially larger for data the client already has.
+
+**How did you choose the line colours?**
+For contrast against a muted basemap and from each other, including under
+common forms of colour blindness — the pairs most likely to appear together
+(Western against Central, Harbour against Trans-Harbour) differ in lightness
+as well as hue, so they stay distinguishable in greyscale. Colour is also
+never the only signal: walking legs are dashed and thinner regardless.
+
+## Read before the later phases
+
+- Docker multi-stage builds: Go binary plus static assets in one small image
+- GitHub Actions: caching Go modules and npm, and running the pipeline tests
+- k6 or vegeta against `make serve`, which is the measurement Phase 6 is missing
