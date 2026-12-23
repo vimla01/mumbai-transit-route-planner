@@ -75,6 +75,14 @@ api-smoke: ## Curl the running API (needs `make serve` in another shell)
 	@curl -sS localhost$(or $(ADDR),:8080)/health | head -c 400; echo
 	@curl -sS "localhost$(or $(ADDR),:8080)/route?from=ANDHERI&to=CSMT&depart=09:00" | head -c 900; echo
 
+.PHONY: bench
+bench: ## Measure the engine and write docs/BENCHMARKS.md
+	cd $(ROUTER) && $(GO) run ./bench -feed ../data/gtfs -n $(or $(N),1000) -out ../docs/BENCHMARKS.md
+
+.PHONY: bench-go
+bench-go: ## Go benchmarks: ns/op, allocs/op, custom work counters
+	cd $(ROUTER) && $(GO) test ./internal/... -run XXX -bench . -benchmem
+
 .PHONY: bench-walk
 bench-walk: ## Benchmark A* against plain Dijkstra on the walking network
 	cd $(ROUTER) && $(GO) test ./internal/walk/ -run XXX -bench . -benchmem

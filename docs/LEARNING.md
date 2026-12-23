@@ -642,3 +642,93 @@ by an order of magnitude I would push cancellation into the loops.
 - `testing.B`, `b.ReportMetric`, and why `-benchmem` matters for this engine
 - percentile latency from a sample, and why p95 is reported rather than a mean
 - how to state machine specs so a benchmark number means something later
+
+---
+
+# Phase 6 — measuring, and being wrong about it
+
+## Concepts
+
+### Why percentiles, not means
+Latency distributions in routing are skewed: a long right tail of queries that
+traverse the whole network. The mean sits somewhere unhelpful between the
+common case and the tail. The median says what a typical request costs; p95
+and p99 say what a bad one costs, and a bad one is what a user remembers.
+Nearest-rank percentiles report a value that was actually measured rather than
+interpolating between two.
+
+### A benchmark is an experiment, and experiments have artifacts
+Two separate measurement bugs changed the conclusions here, and neither was
+visible in the code:
+
+- `container/heap` takes `any`, so every push boxes. TD-Dijkstra was paying
+  3,361 allocations per query for the standard library's calling convention,
+  not for its algorithm — a 33% penalty that would have been reported as
+  RAPTOR's advantage.
+- The walking benchmark was timing unreachable node pairs. Both algorithms
+  exhaust the component and fail, A* paying for a heuristic that can prune
+  nothing. That measured failure speed and called it search speed.
+
+The lesson is procedural: when a benchmark result surprises you, suspect the
+measurement before the algorithm.
+
+### Fewer nodes explored is not faster
+A* settles 3.4x fewer nodes than Dijkstra on the street graph and still loses
+at p95, because its heuristic costs a haversine per node pushed — four trig
+calls and a square root — against an addition and a comparison. Node counts
+are a proxy for work, and a proxy can be wrong when the per-node cost differs.
+
+## The claim I had to retract
+
+Earlier in this project I reported that A* was "3.6x faster and explores 3.4x
+fewer nodes" than Dijkstra. The node count held up. The speed did not: that
+measurement was taken on a synthetic 3,600-node lattice with uniform edge
+lengths, which is close to the best case for a geometric heuristic. On the real
+street graph, with the measurement artifact removed, A* is about 1.5x faster at
+the median and *slower* at p95.
+
+Reporting a synthetic number as though it described the real system is the
+exact failure the project brief warns against: "do not claim any algorithm is
+faster without benchmarking it on the same data and queries." I did it anyway,
+in passing, in a progress note. Worth remembering that the rule is easiest to
+break when you are not formally benchmarking.
+
+## Likely interview questions
+
+**Is RAPTOR faster than Dijkstra?**
+On this data, yes: about 1.4x at the median and 2.4x at p95, over 1,000 seeded
+queries where both agree on the answer 100% of the time. I would not state it
+more strongly than that, because it is one network of 123 stops — the result
+could differ on a dense bus network with thousands of stops and far more routes
+per stop.
+
+**Why does RAPTOR win more in the tail than at the median?**
+Because its work is bounded by rounds. Five rounds over the routes touching
+marked stops is roughly the same cost whatever the query, whereas Dijkstra's
+settled-node count grows with how much of the network a long journey reaches.
+The hard queries are where the structural advantage shows.
+
+**Your A* explores fewer nodes but is sometimes slower. Why keep it?**
+Because it wins at the median, where most requests live, and because the
+first/last mile runs several short searches per plan — exactly the shape A*
+suits. If the p95 mattered more than the median I would reconsider, or make
+the heuristic cheaper by projecting coordinates to metres once at load and
+using Euclidean distance, which is still admissible and has no trig.
+
+**How do you stop a benchmark from lying to you?**
+Fix the seed so the queries are identical across runs, record the machine, run
+each query once and time it individually rather than trusting an averaged
+loop, and print the correctness match rate next to the timings so a comparison
+between two algorithms is visibly a comparison of the same computation. And
+when a number surprises you, check the harness first.
+
+**What would you measure next?**
+The API under concurrent load, which these numbers do not cover at all —
+single-query latency says nothing about behaviour at 500 requests per second
+with a pool under contention. That needs k6 or vegeta against `make serve`.
+
+## Read before Phase 7
+
+- Leaflet layers, polylines and fitBounds
+- debouncing user input against an HTTP API
+- rendering a Pareto set so "fastest" and "fewest changes" are both legible
