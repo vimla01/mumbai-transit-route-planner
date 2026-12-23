@@ -1,0 +1,137 @@
+// Types mirror the Go DTOs in router/internal/api. They are written out by
+// hand rather than generated: the API is small, and a hand-written type is a
+// place to record what a field MEANS, which a generator cannot do.
+
+export interface Place {
+  stop_id?: string;
+  name?: string;
+  lat: number;
+  lon: number;
+}
+
+export interface Leg {
+  kind: "walk" | "ride";
+  from: Place;
+  to: Place;
+  /** GTFS clock time; hours may exceed 23 for a journey past midnight. */
+  depart: string;
+  arrive: string;
+  seconds: number;
+  metres?: number;
+  trip_id?: string;
+  train_number?: string;
+  route_id?: string;
+  /** Line code: W, C, H, T or U. */
+  line?: string;
+  service_class?: string;
+  headsign?: string;
+  air_conditioned?: boolean;
+  /** Stations passed through without changing. */
+  intermediate?: string[];
+}
+
+export interface Journey {
+  depart: string;
+  arrive: string;
+  seconds: number;
+  transfers: number;
+  trips: number;
+  walk_seconds: number;
+  legs: Leg[];
+}
+
+export interface RouteResponse {
+  query: { from: Place; to: Place; depart: string; day: string };
+  count: number;
+  journeys: Journey[];
+  stats: Record<string, number>;
+  note?: string;
+}
+
+export interface Stop {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+}
+
+export interface Health {
+  status: string;
+  feed_version: string;
+  stops: number;
+  trips: number;
+  raptor_routes: number;
+  walk_nodes: number;
+  walk_edges: number;
+}
+
+/** The engine's own error shape. `code` is stable; `message` may be reworded. */
+export interface ApiErrorBody {
+  error: { code: string; message: string; field?: string; request_id?: string };
+}
+
+export class ApiError extends Error {
+  code: string;
+  field?: string;
+  requestId?: string;
+
+  constructor(body: ApiErrorBody["error"], status: number) {
+    super(body.message || `request failed with status ${status}`);
+    this.name = "ApiError";
+    this.code = body.code;
+    this.field = body.field;
+    this.requestId = body.request_id;
+  }
+}
+
+// In development Vite proxies /api to the Go server, so the browser sees one
+// origin and no CORS is needed. A deployment can point elsewhere with
+// VITE_API_URL.
+const BASE = import.meta.env.VITE_API_URL ?? "/api";
+
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, { signal });
+  } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
+    throw new Error(
+      "Cannot reach the routing engine. Is it running? Try `make serve`.",
+    );
+  }
+  if (!res.ok) {
+    let body: ApiErrorBody | undefined;
+    try {
+      body = (await res.json()) as ApiErrorBody;
+    } catch {
+      throw new Error(`Request failed with status ${res.status}`);
+    }
+    throw new ApiError(body.error, res.status);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  health: (signal?: AbortSignal) => get<Health>("/health", signal),
+  stops: (signal?: AbortSignal) =>
+    get<{ count: number; stops: Stop[] }>("/stops", signal),
+  route: (
+    params: {
+      from: string;
+      to: string;
+      depart: string;
+      day: string;
+      maxWalk?: number;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams({
+      from: params.from,
+      to: params.to,
+      depart: params.depart,
+      day: params.day,
+    });
+    if (params.maxWalk) q.set("max_walk", String(params.maxWalk));
+    return get<RouteResponse>(`/route?${q}`, signal);
+  },
+};

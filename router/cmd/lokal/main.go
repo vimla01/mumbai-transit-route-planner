@@ -324,10 +324,21 @@ func runServer(feed *gtfs.Feed, feedDir, addr, cors string, timeout time.Duratio
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	planner, err := plan.NewPlanner(feed, graph)
+	// The server starts even when the walking network is incomplete, so
+	// station-to-station routing keeps working; /health reports the gap.
+	planner, err := plan.NewPlannerWithOptions(feed, graph,
+		plan.PlannerOptions{AllowPartialCoverage: true})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
+	}
+	if cov := planner.Coverage(); !cov.Complete() {
+		log.Warn("walking network does not reach every station; "+
+			"door-to-door routing will not work near them",
+			"covered", cov.Covered, "total", cov.Total,
+			"uncovered", len(cov.Uncovered))
+		fmt.Printf("warning: walk graph covers %d of %d stations; run `make walkgraph`\n",
+			cov.Covered, cov.Total)
 	}
 
 	srv := &http.Server{

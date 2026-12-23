@@ -104,19 +104,29 @@ type healthResponse struct {
 	Routes      int    `json:"raptor_routes"`
 	WalkNodes   int    `json:"walk_nodes"`
 	WalkEdges   int    `json:"walk_edges"`
+	// StopsWithWalkAccess says how many stations the walking network reaches.
+	// When it is below Stops, door-to-door routing near the rest will find no
+	// way in or out, and saying so here is better than a confusing empty result.
+	StopsWithWalkAccess int `json:"stops_with_walk_access"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	feed := s.planner.Feed()
 	graph := s.planner.Graph()
+	status := "ok"
+	if !s.planner.Coverage().Complete() {
+		status = "degraded"
+	}
 	writeJSON(w, s.log, http.StatusOK, healthResponse{
-		Status:      "ok",
+		Status:      status,
 		FeedVersion: feed.FeedVersion,
 		Stops:       feed.NumStops(),
 		Trips:       len(feed.Trips),
 		Routes:      len(feed.Routes),
 		WalkNodes:   graph.NumNodes(),
 		WalkEdges:   graph.NumEdges(),
+
+		StopsWithWalkAccess: s.planner.Coverage().Covered,
 	})
 }
 

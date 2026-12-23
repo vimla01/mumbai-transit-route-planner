@@ -159,6 +159,8 @@ type Planner struct {
 
 	walkPool   sync.Pool
 	raptorPool sync.Pool
+
+	coverage Coverage
 }
 
 // Feed exposes the loaded timetable, which is read-only.
@@ -185,12 +187,43 @@ func (p *Planner) borrowRaptor() *raptor.Searcher {
 
 func (p *Planner) returnRaptor(s *raptor.Searcher) { p.raptorPool.Put(s) }
 
-// NewPlanner indexes the stops and snaps each one onto the walking network.
+// PlannerOptions configures construction.
+type PlannerOptions struct {
+	// AllowPartialCoverage keeps the planner usable when the walking network
+	// does not reach every station.
+	//
+	// WHY THIS EXISTS: the strict default is right for a finished deployment —
+	// a station with no walkable street near it means the walk graph is wrong,
+	// and failing at startup says so loudly. But refusing to start at all also
+	// takes down station-to-station routing, which needs no walking network
+	// whatsoever. An engine that serves nothing because one feature's data is
+	// incomplete is worse than one that serves what it can and says what it
+	// cannot.
+	AllowPartialCoverage bool
+}
+
+// Coverage reports how much of the network the walking graph reaches.
+type Coverage struct {
+	Total     int
+	Covered   int
+	Uncovered []string
+}
+
+// Complete reports whether every stop has walkable network near it.
+func (c Coverage) Complete() bool { return len(c.Uncovered) == 0 }
+
+// NewPlanner indexes the stops and snaps each one onto the walking network,
+// failing if any stop is out of reach.
+func NewPlanner(feed *gtfs.Feed, graph *walk.Graph) (*Planner, error) {
+	return NewPlannerWithOptions(feed, graph, PlannerOptions{})
+}
+
+// NewPlannerWithOptions is NewPlanner with control over strictness.
 //
 // Snapping every stop up front rather than per query is worth it: there are
-// only 123 of them and they never move, and it surfaces a stop that the
-// walking network does not cover at startup instead of mid-request.
-func NewPlanner(feed *gtfs.Feed, graph *walk.Graph) (*Planner, error) {
+// only 123 of them and they never move, and it surfaces a stop the walking
+// network does not cover at startup instead of mid-request.
+func NewPlannerWithOptions(feed *gtfs.Feed, graph *walk.Graph, opt PlannerOptions) (*Planner, error) {
 	p := &Planner{
 		feed:      feed,
 		graph:     graph,
@@ -198,25 +231,32 @@ func NewPlanner(feed *gtfs.Feed, graph *walk.Graph) (*Planner, error) {
 		stopNode:  make([]int32, feed.NumStops()),
 		stopSnapM: make([]float64, feed.NumStops()),
 	}
-	var stranded []string
 	for i := 0; i < feed.NumStops(); i++ {
 		node, dist, ok := graph.Nearest(feed.StopLat[i], feed.StopLon[i], snapMaxMetres)
 		if !ok {
+			// Left as NoNode, which reach() already skips, so an uncovered
+			// station is simply never offered as a way in or out.
 			p.stopNode[i] = walk.NoNode
-			stranded = append(stranded, feed.StopIDs[i])
+			p.coverage.Uncovered = append(p.coverage.Uncovered, feed.StopIDs[i])
 			continue
 		}
 		p.stopNode[i] = node
 		p.stopSnapM[i] = dist
+		p.coverage.Covered++
 	}
-	if len(stranded) > 0 {
+	p.coverage.Total = feed.NumStops()
+
+	if !opt.AllowPartialCoverage && !p.coverage.Complete() {
 		return nil, fmt.Errorf(
 			"%d stop(s) are more than %.0f m from the walking network: %v; "+
 				"the walk graph does not cover them",
-			len(stranded), snapMaxMetres, stranded)
+			len(p.coverage.Uncovered), snapMaxMetres, p.coverage.Uncovered)
 	}
 	return p, nil
 }
+
+// Coverage reports how much of the network the walking graph reaches.
+func (p *Planner) Coverage() Coverage { return p.coverage }
 
 // StopNode exposes the walking node a stop snapped to, for tests and tooling.
 func (p *Planner) StopNode(s gtfs.StopIdx) int32 { return p.stopNode[s] }
