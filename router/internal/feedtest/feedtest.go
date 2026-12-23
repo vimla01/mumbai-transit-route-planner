@@ -326,3 +326,20 @@ func haversine(lat1, lon1, lat2, lon2 float64) float64 {
 	h := math.Sin(dp/2)*math.Sin(dp/2) + math.Cos(p1)*math.Cos(p2)*math.Sin(dl/2)*math.Sin(dl/2)
 	return 2 * r * math.Asin(math.Sqrt(h))
 }
+
+// TryRealFeed loads the pipeline's feed without a *testing.T, so benchmarks
+// can use it and skip cleanly when it has not been built.
+func TryRealFeed() (*gtfs.Feed, bool) {
+	dir, err := filepath.Abs(filepath.Join("..", "..", "..", "data", "gtfs"))
+	if err != nil {
+		return nil, false
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stops.txt")); err != nil {
+		return nil, false
+	}
+	f, _, err := gtfs.Load(dir, nil)
+	if err != nil {
+		return nil, false
+	}
+	return f, true
+}

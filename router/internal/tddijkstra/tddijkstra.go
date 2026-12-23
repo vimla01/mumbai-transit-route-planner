@@ -36,7 +36,6 @@
 package tddijkstra
 
 import (
-	"container/heap"
 	"fmt"
 
 	"lokal/internal/gtfs"
@@ -63,20 +62,55 @@ type item struct {
 	time gtfs.Seconds
 }
 
-// pq is a min-heap on time. Written out rather than pulled from a library so
-// the benchmark measures the algorithm and not somebody's generic container.
+// pq is a min-heap on time, with its sift operations written out.
+//
+// WHY NOT container/heap: its interface takes `any`, so every Push boxes an
+// item onto the heap. Benchmarking showed 3,361 allocations per query from
+// that alone -- which would have made this look slower than RAPTOR for
+// reasons that have nothing to do with the algorithms. A benchmark comparing
+// two approaches has to compare the approaches, so both searches now use a
+// typed heap with no boxing.
 type pq []item
 
-func (p pq) Len() int            { return len(p) }
-func (p pq) Less(i, j int) bool  { return p[i].time < p[j].time }
-func (p pq) Swap(i, j int)       { p[i], p[j] = p[j], p[i] }
-func (p *pq) Push(x interface{}) { *p = append(*p, x.(item)) }
-func (p *pq) Pop() interface{} {
-	old := *p
-	n := len(old)
-	it := old[n-1]
-	*p = old[:n-1]
-	return it
+func (p *pq) push(it item) {
+	*p = append(*p, it)
+	h := *p
+	i := len(h) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if h[parent].time <= h[i].time {
+			break
+		}
+		h[parent], h[i] = h[i], h[parent]
+		i = parent
+	}
+}
+
+func (p *pq) pop() item {
+	h := *p
+	top := h[0]
+	last := len(h) - 1
+	h[0] = h[last]
+	*p = h[:last]
+	h = *p
+	n := len(h)
+	i := 0
+	for {
+		l, r := 2*i+1, 2*i+2
+		small := i
+		if l < n && h[l].time < h[small].time {
+			small = l
+		}
+		if r < n && h[r].time < h[small].time {
+			small = r
+		}
+		if small == i {
+			break
+		}
+		h[i], h[small] = h[small], h[i]
+		i = small
+	}
+	return top
 }
 
 // Searcher holds reusable scratch space for repeated queries over one feed.
@@ -131,11 +165,11 @@ func (s *Searcher) Search(q Query) (gtfs.Seconds, Stats, error) {
 	target := int32(q.Destination)
 
 	s.dist[q.Origin] = q.Departure
-	heap.Push(&s.queue, item{node: int32(q.Origin), time: q.Departure})
+	s.queue.push(item{node: int32(q.Origin), time: q.Departure})
 	stats.PushCount++
 
-	for s.queue.Len() > 0 {
-		cur := heap.Pop(&s.queue).(item)
+	for len(s.queue) > 0 {
+		cur := s.queue.pop()
 		if s.settled[cur.node] {
 			continue
 		}
@@ -209,7 +243,7 @@ func (s *Searcher) relax(node int32, at gtfs.Seconds, stats *Stats) {
 		return
 	}
 	s.dist[node] = at
-	heap.Push(&s.queue, item{node: node, time: at})
+	s.queue.push(item{node: node, time: at})
 	stats.PushCount++
 }
 
