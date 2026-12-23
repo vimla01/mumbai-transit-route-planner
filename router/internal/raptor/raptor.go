@@ -30,15 +30,53 @@ import (
 // changes do not exist in practice, and the cap bounds the work per query.
 const DefaultMaxRounds = 5
 
+// Access is a stop reachable on foot from an address, with the walking time
+// to get there (for an origin) or away from it (for a destination).
+type Access struct {
+	Stop    gtfs.StopIdx
+	Seconds gtfs.Seconds
+}
+
 // Query is a single earliest-arrival request.
+//
+// There are two ways to say where a journey begins and ends. For a
+// stop-to-stop query, set Origin and Destination. For an address-to-address
+// query, set From and To to the stops reachable on foot from each address,
+// each with its walking time; those override Origin and Destination.
+//
+// WHY MULTI-SOURCE IS INSIDE RAPTOR AND NOT A WRAPPER
+// Running one search per candidate station and taking the best would give the
+// right answer but do k times the work, and it would break target pruning:
+// each search would prune against its own destination arrival rather than the
+// best found across all of them. Feeding every access stop in as a round-0
+// label lets one search do it, which is what the RAPTOR paper's
+// "multi-criteria initialisation" is for.
 type Query struct {
 	Origin      gtfs.StopIdx
 	Destination gtfs.StopIdx
+	From        []Access
+	To          []Access
 	Departure   gtfs.Seconds
 	Day         gtfs.Day
 	// MaxRounds is the maximum number of trips a journey may use.
 	// Zero means DefaultMaxRounds.
 	MaxRounds int
+}
+
+// sources returns the round-0 labels this query starts from.
+func (q Query) sources() []Access {
+	if len(q.From) > 0 {
+		return q.From
+	}
+	return []Access{{Stop: q.Origin, Seconds: 0}}
+}
+
+// targets returns the stops that count as arriving, with their egress walks.
+func (q Query) targets() []Access {
+	if len(q.To) > 0 {
+		return q.To
+	}
+	return []Access{{Stop: q.Destination, Seconds: 0}}
 }
 
 // LegKind distinguishes riding a train from walking between stops.
@@ -82,8 +120,18 @@ type Journey struct {
 	// Trips is the number of ride legs, which is the RAPTOR round that found
 	// this journey.
 	Trips int
-	// WalkSeconds is the total time spent walking on footpaths.
+	// WalkSeconds is the total time spent walking on footpaths between stops.
+	// It excludes the street access and egress walks below.
 	WalkSeconds gtfs.Seconds
+
+	// AccessStop is the stop this journey boarded from, and AccessSeconds the
+	// street walk to reach it. Both are zero-valued for a stop-to-stop query.
+	AccessStop    gtfs.StopIdx
+	AccessSeconds gtfs.Seconds
+	// EgressStop is the stop this journey ended at, and EgressSeconds the
+	// street walk from there to the destination address.
+	EgressStop    gtfs.StopIdx
+	EgressSeconds gtfs.Seconds
 }
 
 // Stats records the work a search did, for the Phase 6 benchmarks.
@@ -135,6 +183,7 @@ const (
 
 type hop struct {
 	kind                hopKind
+	access              gtfs.Seconds // hopOrigin only: the street walk in
 	trip                gtfs.TripIdx
 	route               gtfs.RouteIdx
 	boardPos, alightPos int32
@@ -164,6 +213,42 @@ type Searcher struct {
 	queuePos   []int32         // earliest boarding position per queued route
 	queuedAt   []int32         // per-route position, or -1 when not queued
 	rounds     int
+
+	// zeroChange marks stops where no interchange time is charged: the stops
+	// a journey starts from. A traveller standing at the origin, or arriving
+	// on foot from the street, has not yet begun a transfer.
+	zeroChange []bool
+	// targets is this query's egress set, cached for the pruning bound.
+	targets []Access
+}
+
+// changeTime is the interchange time charged before boarding at p.
+//
+// This mirrors gtfs.Feed.ChangeTime but over a SET of change-free stops
+// rather than a single origin, because an address-to-address query has one
+// per access station. For a stop-to-stop query the set holds exactly the
+// origin, so the two agree exactly -- which is what keeps the correctness
+// oracle comparing like with like.
+func (s *Searcher) changeTime(p gtfs.StopIdx) gtfs.Seconds {
+	if s.zeroChange[p] {
+		return 0
+	}
+	return s.feed.MinTransfer[p]
+}
+
+// targetBound is the best arrival at the destination found so far, including
+// each target's egress walk. Target pruning compares against this.
+func (s *Searcher) targetBound() gtfs.Seconds {
+	bound := gtfs.Invalid
+	for _, t := range s.targets {
+		if s.best[t.Stop] == gtfs.Invalid {
+			continue
+		}
+		if v := s.best[t.Stop] + t.Seconds; v < bound {
+			bound = v
+		}
+	}
+	return bound
 }
 
 // NewSearcher prepares scratch space for searches over f.
@@ -182,6 +267,7 @@ func (s *Searcher) resize(maxRounds int) {
 		}
 		s.best = make([]gtfs.Seconds, n)
 		s.inMarked = make([]bool, n)
+		s.zeroChange = make([]bool, n)
 		s.queuedAt = make([]int32, len(s.feed.Routes))
 		s.rounds = maxRounds + 1
 	}
@@ -194,6 +280,7 @@ func (s *Searcher) resize(maxRounds int) {
 	for p := range s.best {
 		s.best[p] = gtfs.Invalid
 		s.inMarked[p] = false
+		s.zeroChange[p] = false
 	}
 	for r := range s.queuedAt {
 		s.queuedAt[r] = -1
@@ -224,27 +311,48 @@ func (s *Searcher) rotate() {
 func (s *Searcher) Search(q Query) (Result, error) {
 	f := s.feed
 	n := gtfs.StopIdx(f.NumStops())
-	if q.Origin < 0 || q.Origin >= n {
-		return Result{}, fmt.Errorf("origin stop %d out of range", q.Origin)
+	sources, targets := q.sources(), q.targets()
+	for _, a := range sources {
+		if a.Stop < 0 || a.Stop >= n {
+			return Result{}, fmt.Errorf("origin stop %d out of range", a.Stop)
+		}
+		if a.Seconds < 0 {
+			return Result{}, fmt.Errorf("negative access time for stop %d", a.Stop)
+		}
 	}
-	if q.Destination < 0 || q.Destination >= n {
-		return Result{}, fmt.Errorf("destination stop %d out of range", q.Destination)
+	for _, a := range targets {
+		if a.Stop < 0 || a.Stop >= n {
+			return Result{}, fmt.Errorf("destination stop %d out of range", a.Stop)
+		}
+		if a.Seconds < 0 {
+			return Result{}, fmt.Errorf("negative egress time for stop %d", a.Stop)
+		}
 	}
 	maxRounds := q.MaxRounds
 	if maxRounds <= 0 {
 		maxRounds = DefaultMaxRounds
 	}
 	s.resize(maxRounds)
+	s.targets = targets
 
 	var stats Stats
 
-	// ---- round 0: we are at the origin, and can walk from it ----
-	// The origin is marked so round 1 boards there, and footpaths are relaxed
-	// straight away so a journey may begin on foot.
-	s.tau[0][q.Origin] = q.Departure
-	s.best[q.Origin] = q.Departure
-	s.hops[0][q.Origin] = hop{kind: hopOrigin, arriveAt: q.Departure}
-	s.mark(q.Origin)
+	// ---- round 0: the stops we can start from, and walks out of them ----
+	// Each source is labelled with the time we can be there, so a station a
+	// ten minute walk away starts ten minutes later than one at our feet.
+	// Sources are marked so round 1 boards there, and footpaths are relaxed
+	// straight away so a journey may begin by walking between stations.
+	for _, a := range sources {
+		at := q.Departure + a.Seconds
+		if at >= s.tau[0][a.Stop] {
+			continue // a nearer access stop already reaches this one sooner
+		}
+		s.tau[0][a.Stop] = at
+		s.best[a.Stop] = at
+		s.hops[0][a.Stop] = hop{kind: hopOrigin, arriveAt: at, access: a.Seconds}
+		s.zeroChange[a.Stop] = true
+		s.mark(a.Stop)
+	}
 	s.relaxFootpaths(0, q, &stats)
 	s.rotate()
 
@@ -290,7 +398,7 @@ func (s *Searcher) Search(q Query) (Result, error) {
 	}
 	stats.Rounds = used
 
-	return Result{Journeys: s.collect(q, used), Stats: stats}, nil
+	return Result{Journeys: s.collect(q, targets, used), Stats: stats}, nil
 }
 
 // scanRoute walks one route once, riding the earliest catchable trip and
@@ -315,8 +423,8 @@ func (s *Searcher) scanRoute(k int, r gtfs.RouteIdx, startPos int32, q Query, st
 			// about this stop, or about the destination, can never contribute
 			// to an answer, so it is not worth propagating.
 			limit := s.best[p]
-			if s.best[q.Destination] < limit {
-				limit = s.best[q.Destination]
+			if bound := s.targetBound(); bound < limit {
+				limit = bound
 			}
 			if arr < limit {
 				s.tau[k][p] = arr
@@ -341,7 +449,7 @@ func (s *Searcher) scanRoute(k int, r gtfs.RouteIdx, startPos int32, q Query, st
 		if prev == gtfs.Invalid {
 			continue
 		}
-		ready := prev + f.ChangeTime(p, q.Origin)
+		ready := prev + s.changeTime(p)
 		if currentTrip < 0 || ready <= f.Departure(trips[currentTrip], pos) {
 			if ti := f.EarliestTrip(r, pos, ready, q.Day); ti >= 0 && ti != currentTrip {
 				currentTrip = ti
@@ -359,7 +467,7 @@ func (s *Searcher) scanRoute(k int, r gtfs.RouteIdx, startPos int32, q Query, st
 // That is why the footpath set must be transitively closed (see
 // docs/DATA_SOURCES.md 8.3) -- without closure, a two-leg walk would be
 // deferred to the next round and counted as a trip the traveller never took.
-func (s *Searcher) relaxFootpaths(k int, q Query, stats *Stats) {
+func (s *Searcher) relaxFootpaths(k int, _ Query, stats *Stats) {
 	f := s.feed
 	snapshot := len(s.markedNext)
 	for i := 0; i < snapshot; i++ {
@@ -371,7 +479,7 @@ func (s *Searcher) relaxFootpaths(k int, q Query, stats *Stats) {
 		for _, fp := range f.FootpathsFrom(p) {
 			stats.FootpathsRelaxd++
 			cand := base + fp.Seconds
-			if cand < s.tau[k][fp.To] && cand < s.best[q.Destination] {
+			if cand < s.tau[k][fp.To] && cand < s.targetBound() {
 				s.tau[k][fp.To] = cand
 				s.best[fp.To] = cand
 				s.hops[k][fp.To] = hop{
@@ -390,30 +498,45 @@ func (s *Searcher) relaxFootpaths(k int, q Query, stats *Stats) {
 //
 // A journey is kept only when its round strictly improves on every earlier
 // round: more trips for the same or a later arrival is never worth offering.
-func (s *Searcher) collect(q Query, usedRounds int) []Journey {
+func (s *Searcher) collect(q Query, targets []Access, usedRounds int) []Journey {
 	var out []Journey
 	bestSoFar := gtfs.Invalid
 	for k := 0; k <= usedRounds; k++ {
-		arr := s.tau[k][q.Destination]
+		// With several possible egress stations, the arrival that counts is
+		// the best of (arrive at station + walk from it to the address).
+		arr, at, egress := gtfs.Invalid, gtfs.StopIdx(-1), gtfs.Seconds(0)
+		for _, t := range targets {
+			if s.tau[k][t.Stop] == gtfs.Invalid {
+				continue
+			}
+			if v := s.tau[k][t.Stop] + t.Seconds; v < arr {
+				arr, at, egress = v, t.Stop, t.Seconds
+			}
+		}
 		if arr == gtfs.Invalid || arr >= bestSoFar {
 			continue
 		}
 		bestSoFar = arr
-		j, err := s.reconstruct(q, k)
+		j, err := s.reconstruct(q, at, k)
 		if err != nil {
 			continue
 		}
+		j.EgressStop = at
+		j.EgressSeconds = egress
+		j.Arrival = arr
 		out = append(out, j)
 	}
 	return out
 }
 
 // reconstruct walks the hop labels backwards from the destination.
-func (s *Searcher) reconstruct(q Query, k int) (Journey, error) {
+func (s *Searcher) reconstruct(q Query, end gtfs.StopIdx, k int) (Journey, error) {
 	f := s.feed
 	var legs []Leg
-	p := q.Destination
+	p := end
 	round := k
+	var accessStop gtfs.StopIdx = -1
+	var accessSeconds gtfs.Seconds
 
 	// A journey cannot have more legs than rounds plus one walk per round,
 	// so this bound simply refuses to loop forever on a corrupt label.
@@ -421,8 +544,11 @@ func (s *Searcher) reconstruct(q Query, k int) (Journey, error) {
 		h := s.hops[round][p]
 		switch h.kind {
 		case hopOrigin:
+			accessStop, accessSeconds = p, h.access
 			reverse(legs)
-			return finish(legs, q), nil
+			j := finish(legs, q)
+			j.AccessStop, j.AccessSeconds = accessStop, accessSeconds
+			return j, nil
 
 		case hopWalk:
 			legs = append(legs, Leg{
@@ -483,6 +609,10 @@ func finish(legs []Leg, q Query) Journey {
 	if len(legs) > 0 {
 		j.Arrival = legs[len(legs)-1].ArriveAt
 		j.Departure = legs[0].DepartAt
+	} else {
+		// No train and no footpath: the access and egress walks meet at one
+		// station, so the whole journey is on foot. collect sets the arrival.
+		j.Arrival = q.Departure
 	}
 	return j
 }

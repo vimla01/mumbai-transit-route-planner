@@ -4,6 +4,7 @@
 // a journey is inspected by hand.
 //
 //	lokal -from ANDHERI -to CSMT -depart 09:00 -day weekday
+//	lokal -from-at 19.0280,72.8370 -to-at 18.9340,72.8270 -depart 09:00
 //	lokal -stops
 package main
 
@@ -13,11 +14,14 @@ import (
 	"log/slog"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"lokal/internal/gtfs"
+	"lokal/internal/plan"
 	"lokal/internal/raptor"
 	"lokal/internal/tddijkstra"
+	"lokal/internal/walk"
 )
 
 func main() {
@@ -29,6 +33,10 @@ func main() {
 		day     = flag.String("day", "weekday", "day of week, or weekday/weekend")
 		rounds  = flag.Int("rounds", raptor.DefaultMaxRounds, "maximum trips per journey")
 		list    = flag.Bool("stops", false, "list stop ids and exit")
+		fromAt  = flag.String("from-at", "", "origin as lat,lng (door-to-door routing)")
+		toAt    = flag.String("to-at", "", "destination as lat,lng (door-to-door routing)")
+		kAccess = flag.Int("k", plan.DefaultMaxAccessStations, "candidate stations per end")
+		maxWalk = flag.Float64("max-walk", plan.DefaultMaxAccessMetres, "longest street walk, metres")
 		oracle  = flag.Bool("oracle", false, "also run time-dependent Dijkstra and compare")
 		verbose = flag.Bool("v", false, "verbose logging")
 	)
@@ -57,6 +65,27 @@ func main() {
 		return
 	}
 
+	departAt, err := parseClock(*depart)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
+	d, err := gtfs.ParseDay(*day)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
+
+	// Door-to-door mode: needs the walking network as well as the timetable.
+	if *fromAt != "" || *toAt != "" {
+		if *fromAt == "" || *toAt == "" {
+			fmt.Fprintln(os.Stderr, "error: -from-at and -to-at must be given together")
+			os.Exit(2)
+		}
+		runDoorToDoor(feed, *feedDir, *fromAt, *toAt, departAt, d, *kAccess, *maxWalk, *rounds)
+		return
+	}
+
 	if *from == "" || *to == "" {
 		fmt.Fprintln(os.Stderr, "error: -from and -to are required (use -stops to list them)")
 		flag.Usage()
@@ -73,17 +102,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: unknown destination stop %q\n", *to)
 		os.Exit(2)
 	}
-	departAt, err := parseClock(*depart)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(2)
-	}
-	d, err := gtfs.ParseDay(*day)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(2)
-	}
-
 	q := raptor.Query{Origin: origin, Destination: dest, Departure: departAt, Day: d, MaxRounds: *rounds}
 	res, err := raptor.NewSearcher(feed).Search(q)
 	if err != nil {
@@ -185,4 +203,99 @@ func durStr(d gtfs.Seconds) string {
 		return fmt.Sprintf("%dm", m)
 	}
 	return fmt.Sprintf("%dh%02dm", m/60, m%60)
+}
+
+// runDoorToDoor plans between two lat/lng points and prints the result.
+func runDoorToDoor(
+	feed *gtfs.Feed, feedDir, fromAt, toAt string,
+	departAt gtfs.Seconds, day gtfs.Day, k int, maxWalkM float64, rounds int,
+) {
+	graph, err := walk.Load(feedDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	planner, err := plan.NewPlanner(feed, graph)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	origin, err := parsePoint(fromAt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: origin: %v\n", err)
+		os.Exit(2)
+	}
+	dest, err := parsePoint(toAt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: destination: %v\n", err)
+		os.Exit(2)
+	}
+
+	journeys, stats, err := planner.Plan(origin, dest, departAt, day, plan.Options{
+		MaxAccessStations: k,
+		MaxAccessMetres:   maxWalkM,
+		MaxRounds:         rounds,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("walk graph: %d nodes, %d directed edges\n", graph.NumNodes(), graph.NumEdges())
+	fmt.Printf("%.5f,%.5f -> %.5f,%.5f departing %s on a %s\n\n",
+		origin.Lat, origin.Lon, dest.Lat, dest.Lon, departAt, day)
+
+	if len(journeys) == 0 {
+		fmt.Println("no journey found")
+	}
+	for i, j := range journeys {
+		label := fmt.Sprintf("%d transfer", j.Transfers)
+		if j.Transfers != 1 {
+			label += "s"
+		}
+		fmt.Printf("option %d: depart %s, arrive %s (%s, %s, %s walking)\n",
+			i+1, j.Departure, j.Arrival, durStr(j.Duration()), label, durStr(j.WalkSeconds))
+		if j.DirectWalk != nil {
+			fmt.Printf("    walk  %s  %.0f m, the whole way\n",
+				durStr(j.DirectWalk.Seconds), j.DirectWalk.Metres)
+		}
+		if j.Access != nil {
+			fmt.Printf("    walk  %s  origin -> %s (%.0f m)\n",
+				durStr(j.Access.Seconds), feed.StopIDs[j.Access.Stop], j.Access.Metres)
+		}
+		if j.Transit != nil {
+			for _, leg := range j.Transit.Legs {
+				printLeg(feed, leg)
+			}
+		}
+		if j.Egress != nil {
+			fmt.Printf("    walk  %s  %s -> destination (%.0f m)\n",
+				durStr(j.Egress.Seconds), feed.StopIDs[j.Egress.Stop], j.Egress.Metres)
+		}
+		fmt.Println()
+	}
+
+	fmt.Printf("first/last mile: %d + %d candidate stations, %d A* searches, %d walk nodes settled\n",
+		stats.AccessCandidates, stats.EgressCandidates, stats.AccessSearches, stats.WalkNodesSettled)
+	fmt.Printf("transit search: %d rounds, %d routes scanned, %d stops visited\n",
+		stats.Raptor.Rounds, stats.Raptor.RoutesScanned, stats.Raptor.StopsVisited)
+}
+
+func parsePoint(s string) (plan.Point, error) {
+	parts := strings.Split(s, ",")
+	if len(parts) != 2 {
+		return plan.Point{}, fmt.Errorf("want lat,lng, got %q", s)
+	}
+	lat, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+	if err != nil {
+		return plan.Point{}, fmt.Errorf("bad latitude: %w", err)
+	}
+	lon, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	if err != nil {
+		return plan.Point{}, fmt.Errorf("bad longitude: %w", err)
+	}
+	if lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+		return plan.Point{}, fmt.Errorf("%.5f,%.5f is not a valid coordinate", lat, lon)
+	}
+	return plan.Point{Lat: lat, Lon: lon}, nil
 }

@@ -12,12 +12,14 @@ package feedtest
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"lokal/internal/gtfs"
+	"lokal/internal/walk"
 )
 
 // Builder accumulates a feed's contents.
@@ -28,6 +30,8 @@ type Builder struct {
 	trips     []string // "route_id,service_id,trip_id,headsign,class"
 	stopTimes []string // "trip_id,arr,dep,stop_id,seq"
 	transfers []string // "from,to,type,seconds"
+	walkNodes []walkNode
+	walkEdges []walkEdge
 }
 
 // New starts a builder with a single Monday-to-Friday service called "WD".
@@ -127,6 +131,19 @@ func (b *Builder) Write(t *testing.T) string {
 			strings.Join(b.transfers, "\n") + "\n",
 		"feed_info.txt": "feed_publisher_name,feed_lang,feed_version\ntest,en,TEST\n",
 	}
+	if len(b.walkNodes) > 0 {
+		var nodes, edges strings.Builder
+		nodes.WriteString("node_id,lat,lon\n")
+		for i, n := range b.walkNodes {
+			nodes.WriteString(fmt.Sprintf("%d,%.7f,%.7f\n", i, n.lat, n.lon))
+		}
+		edges.WriteString("from_node,to_node,metres\n")
+		for _, e := range b.walkEdges {
+			edges.WriteString(fmt.Sprintf("%d,%d,%.2f\n", e.a, e.b, e.metres))
+		}
+		files["walk_nodes.txt"] = nodes.String()
+		files["walk_edges.txt"] = edges.String()
+	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -208,4 +225,104 @@ func joinSuffix(items []string, suffix string) string {
 		out[i] = s + suffix
 	}
 	return strings.Join(out, "\n")
+}
+
+// ---- walking network ----
+//
+// Tests for Phase 4 need a street network as well as a timetable. A lattice is
+// used rather than random edges because its shortest paths are Manhattan
+// distances, so the expected answer can be worked out on paper.
+
+type walkNode struct{ lat, lon float64 }
+type walkEdge struct {
+	a, b   int32
+	metres float64
+}
+
+// WalkNode adds a walkable node and returns its id.
+func (b *Builder) WalkNode(lat, lon float64) int32 {
+	b.walkNodes = append(b.walkNodes, walkNode{lat, lon})
+	return int32(len(b.walkNodes) - 1)
+}
+
+// WalkEdge connects two nodes. Length is their great-circle distance, and the
+// edge is usable in both directions, as pedestrian edges are.
+func (b *Builder) WalkEdge(from, to int32) *Builder {
+	n := b.walkNodes
+	m := haversine(n[from].lat, n[from].lon, n[to].lat, n[to].lon)
+	b.walkEdges = append(b.walkEdges, walkEdge{from, to, m}, walkEdge{to, from, m})
+	return b
+}
+
+// WalkEdgeLength connects two nodes with an explicit length, for tests that
+// need a detour the geometry would not imply -- a footbridge, or the long way
+// round a rail corridor.
+func (b *Builder) WalkEdgeLength(from, to int32, metres float64) *Builder {
+	b.walkEdges = append(b.walkEdges, walkEdge{from, to, metres}, walkEdge{to, from, metres})
+	return b
+}
+
+// WalkLattice covers a bounding box with a rows x cols grid of nodes joined to
+// their orthogonal neighbours, and returns the node ids by [row][col].
+func (b *Builder) WalkLattice(minLat, minLon, maxLat, maxLon float64, rows, cols int) [][]int32 {
+	ids := make([][]int32, rows)
+	dLat := (maxLat - minLat) / float64(rows-1)
+	dLon := (maxLon - minLon) / float64(cols-1)
+	for r := 0; r < rows; r++ {
+		ids[r] = make([]int32, cols)
+		for c := 0; c < cols; c++ {
+			ids[r][c] = b.WalkNode(minLat+float64(r)*dLat, minLon+float64(c)*dLon)
+		}
+	}
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if c+1 < cols {
+				b.WalkEdge(ids[r][c], ids[r][c+1])
+			}
+			if r+1 < rows {
+				b.WalkEdge(ids[r][c], ids[r+1][c])
+			}
+		}
+	}
+	return ids
+}
+
+// LoadWithWalk writes the feed plus the walking network and loads both.
+func (b *Builder) LoadWithWalk(t *testing.T) (*gtfs.Feed, *walk.Graph) {
+	t.Helper()
+	dir := b.Write(t)
+	f, _, err := gtfs.Load(dir, nil)
+	if err != nil {
+		t.Fatalf("loading synthetic feed: %v", err)
+	}
+	g, err := walk.Load(dir)
+	if err != nil {
+		t.Fatalf("loading synthetic walk graph: %v", err)
+	}
+	return f, g
+}
+
+// LoadRealWalkGraph loads the pipeline's exported walking network, skipping
+// when it has not been built.
+func LoadRealWalkGraph(t *testing.T) *walk.Graph {
+	t.Helper()
+	dir := RealFeedDir(t)
+	if _, err := os.Stat(filepath.Join(dir, "walk_nodes.txt")); err != nil {
+		t.Skipf("no walk graph in %s; run `make walkgraph`", dir)
+	}
+	g, err := walk.Load(dir)
+	if err != nil {
+		t.Fatalf("loading the real walk graph: %v", err)
+	}
+	return g
+}
+
+func haversine(lat1, lon1, lat2, lon2 float64) float64 {
+	const r = 6371000.0
+	p1 := lat1 * math.Pi / 180
+	p2 := lat2 * math.Pi / 180
+	dp := p2 - p1
+	dl := (lon2 - lon1) * math.Pi / 180
+	h := math.Sin(dp/2)*math.Sin(dp/2) + math.Cos(p1)*math.Cos(p2)*math.Sin(dl/2)*math.Sin(dl/2)
+	return 2 * r * math.Asin(math.Sqrt(h))
 }
