@@ -396,23 +396,57 @@ the tracks pay a large detour. **Matunga ↔ Matunga Road** is the clearest case
 367 m apart, 1,178 m on foot. **Kurla ↔ Tilaknagar** is 3,606 m around a rail
 yard.
 
-### 8.2 Consequence: the 1 km cap admits only two interchanges
-At the specified 1 km walking limit only **Parel ↔ Prabhadevi** (322 m) and
-**Currey Road ↔ Lower Parel** (668 m) qualify — 4 directed `transfers.txt`
-rows. Twelve further pairs are real interchanges that commuters use but which
-measure 1,010–1,445 m on foot.
+### 8.2 The cap is 1,300 m, raised from 1,000 m on this evidence
+At the originally specified 1 km walking limit only **Parel ↔ Prabhadevi** and
+**Currey Road ↔ Lower Parel** qualified — 4 directed `transfers.txt` rows —
+while genuine interchanges measuring 1,010–1,445 m on foot were excluded.
 
-Raising the cap to **1,300 m** would admit 13 more pairs, including
-Matunga ↔ Matunga Road, Charni Road ↔ Marine Lines, GTB Nagar ↔ Sion and
-Churchgate ↔ CSMT. The cap is a CLI flag:
+The cap is now **1,300 m**, which is about a 17-minute walk and admits 14 real
+interchanges (28 directed rows, 40 after closure):
+
+| pair | straight | walking | detour |
+|---|---|---|---|
+| PAREL ↔ PRABHADEVI | 290 m | 412 m | 1.42× |
+| CURREY ROAD ↔ LOWER PAREL | 346 m | 722 m | 2.09× |
+| DADAR ↔ MATUNGA ROAD | 1,036 m | 1,088 m | 1.05× |
+| CHINCHPOKLI ↔ CURREY ROAD | 729 m | 1,089 m | 1.49× |
+| CHARNI ROAD ↔ MARINE LINES | 888 m | 1,111 m | 1.25× |
+| MASJID ↔ SANDHURST ROAD | 968 m | 1,133 m | 1.17× |
+| DOCKYARD ROAD ↔ REAY ROAD | 1,121 m | 1,173 m | 1.05× |
+| GTB NAGAR ↔ SION | 954 m | 1,208 m | 1.27× |
+| DOMBIVLI ↔ KOPAR | 987 m | 1,212 m | 1.23× |
+| GRANT ROAD ↔ MUMBAI CENTRAL | 784 m | 1,213 m | 1.55× |
+| **MATUNGA ↔ MATUNGA ROAD** | **367 m** | **1,219 m** | **3.32×** |
+| CHINCHPOKLI ↔ MAHALAKSHMI | 1,030 m | 1,252 m | 1.22× |
+| COTTON GREEN ↔ REAY ROAD | 1,072 m | 1,273 m | 1.19× |
+| CHUNABHATTI ↔ SION | 845 m | 1,284 m | 1.52× |
+
+Matunga ↔ Matunga Road is the case that decided it: 367 m apart, 1,219 m on
+foot, and a change commuters make daily.
+
+The cap remains a flag:
 
 ```
-make footpaths                                    # 1,000 m (default)
-.venv/bin/python -m pipeline.build_footpaths --max-walk 1300
+make footpaths                                                  # 1,300 m
+.venv/bin/python -m pipeline.build_footpaths --max-walk 1000    # the old value
 ```
 
-Kept at 1 km by default because that is the specified figure; the evidence for
-changing it is the table above, not a hunch.
+### 8.2b One graph, one answer
+Footpaths were originally measured on eight small walk graphs downloaded just
+for the close station pairs, while the Go engine routed street walking on the
+full network from `build_walk_graph.py`. Two graphs meant two answers to the
+same question — a footpath baked into `transfers.txt` could disagree with the
+engine's own A* about how far apart two stations are.
+
+Both now read the exported network, so a walk is a walk wherever it is
+measured, and deriving footpaths downloads nothing. This did move
+Parel ↔ Prabhadevi from 322 m to 412 m: the full graph offers a different
+route, and the snap distance at each end is now counted. The new figure is
+the one the engine itself would walk.
+
+Two stations, **Diva Jn** and **Mumbra**, have no walkable node within 400 m
+in OpenStreetMap's coverage of Thane district, so they can have no footpaths.
+They are reported rather than silently skipped.
 
 ### 8.3 Transitive closure and the distance cap are incompatible
 RAPTOR relaxes footpaths once per round, and a round is a transfer. If A→B and
@@ -424,11 +458,15 @@ But closure and a distance cap cannot both hold: if A→B is 600 m and B→C is
 600 m then A→C is 1,200 m, which any 1 km cap excludes, breaking closure again.
 There is no cap that is closed except an infinite one.
 
-We therefore close the set exactly within each cluster and record each entry's
-`hops`, accepting that closure may produce a long composed footpath; anything
-over 2.5 km is warned about rather than dropped. At the current cap the two
-qualifying pairs are disjoint, so closure added **0** entries — but the
-machinery is in place and tested for when the cap rises.
+We therefore close the set exactly and record each entry's `hops`, accepting
+that closure may produce a long composed footpath; anything over 2.5 km is
+warned about rather than dropped.
+
+At 1,000 m the two qualifying pairs were disjoint and closure added **0**
+entries. At 1,300 m the footpath graph is connected enough for composition to
+matter: closure adds **12** entries on top of 28 direct ones, the longest being
+Lower Parel → Mahalaxmi at 3,063 m over 3 hops. That is kept, flagged, because
+a closed set is what makes RAPTOR's transfer counts mean anything.
 
 ### 8.4 Why Dadar is not here
 Dadar Western and Dadar Central share one coordinate (§4.3), so a walk graph
@@ -444,7 +482,64 @@ DADAR,DADAR,2,480,transfer_times.csv
 
 | criterion | result |
 |---|---|
-| Parel ↔ Prabhadevi footpath exists and is sane | **322.4 m, 258 s (4.3 min), 1 hop** |
+| Parel ↔ Prabhadevi footpath exists and is sane | **412.5 m, 330 s (5.5 min), 1 hop** |
 | Dadar same-station interchange of 5–8 min | **480 s (8 min)** |
 | Every station snapped to the walk network | 32/32, worst snap 55 m |
 | Walking never shorter than the straight line | enforced as a build gate |
+
+
+---
+
+## 9. Independent validation
+
+Our own checks in `build_gtfs.py` encode what *we* believe GTFS requires:
+monotonic stop times, no orphan references, plausible durations. They cannot
+catch a misreading of the specification, because they *are* that misreading.
+So the feed is also checked by the **MobilityData GTFS validator** (v9.0.1),
+the reference implementation the rest of the transit world uses:
+
+```
+make validate          # errors fail the run
+make validate-strict   # unfamiliar warnings fail it too
+```
+
+The brief named `gtfs-kit` as an option. It is installed and used for a
+complementary structural read — a second library parsing the feed with its own
+type expectations and agreeing on every row count — but **gtfs-kit removed its
+validator in version 11**, and its own documentation now points at
+MobilityData's. Pinning an old release to recover a weaker, unmaintained
+checker would have been worse than using the canonical one.
+
+### 9.1 Result
+
+**Zero errors.** The feed is structurally valid GTFS. 4 notice codes remain,
+27 INFO and 1 WARNING, each reviewed and recorded in `ACCEPTED` in
+`pipeline/validate_feed.py` with its reason. An unfamiliar notice fails the run,
+so a new problem cannot hide among the familiar ones.
+
+### 9.2 What it found that we had got wrong
+
+Three real defects, none of which our own checks could have seen:
+
+| finding | fix |
+|---|---|
+| `route_short_name_too_long` — `"W long-distance"` is 15 characters | short codes: `W-LD`, `C-SF`, `H-S`. The readable form moved to `route_long_name` |
+| `mixed_case_recommended_field` — `route_short_name` must be consistent case | same fix; short names are now uppercase |
+| `missing_feed_contact_email_and_url` | added `feed_contact_url`. A feed nobody can report a fault against is not much of a published artifact |
+| `unknown_file` — `BUILD_REPORT.txt`/`.json` sat inside the feed | moved to `data/reports/`. A feed directory should contain a feed |
+
+### 9.3 What is accepted, and why
+
+- **`unknown_column` (23)** — our `lokal_*` columns carry train number, service
+  class, AC flag and walking distance. GTFS requires consumers to ignore
+  unknown fields, and the Go engine reads them. The validator is right that
+  they are non-standard; that is intentional.
+- **`unknown_file`** — `walk_nodes.txt` and `walk_edges.txt` are the pedestrian
+  network the router reads. They sit beside the feed by convention only;
+  separating them would mean two output paths everywhere.
+- **`missing_recommended_file`** — no `shapes.txt`. We have station coordinates,
+  not route geometry. The frontend draws through intermediate stations instead,
+  which is honest about what the data supports.
+- **`transfer_distance_above_2_km`** — footpaths produced by transitive closure,
+  not walks we recommend. RAPTOR needs a closed footpath set or a two-leg walk
+  is charged as a transfer nobody made (§8.3).

@@ -17,11 +17,13 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 |---|---|---|
 | 1 | Data investigation + GTFS pipeline | **done** |
 | 2 | Footpaths from the OSM walk graph | **done** |
-| 3 | Router core: RAPTOR + TD-Dijkstra oracle | next |
-| 4 | First/last mile: spatial index + A* | not started |
-| 5 | REST API (Go, chi) | not started |
-| 6 | Benchmarks | not started |
-| 7 | React + Leaflet frontend | not started |
+| 3 | Router core: RAPTOR + TD-Dijkstra oracle | **done** |
+| 4 | First/last mile: spatial index + A* | **done** |
+| 5 | REST API (Go, chi) | **done** |
+| 6 | Benchmarks | **done** |
+| 7 | React + Leaflet frontend | **done** |
+| — | Independent GTFS validation | **done** |
+| — | Load testing (k6) | **done** |
 
 ## What Phase 1 produces
 
@@ -34,7 +36,7 @@ A GTFS feed in `data/gtfs/` covering the Mumbai suburban network:
 | trips | 3,141 (3,142 physical trains, 1 excluded as Sunday-only) |
 | stop_times | 53,095 |
 | calendar | 4 weekday services — **no Sunday service**, deliberately |
-| transfers | 127 — 123 same-station interchange times + 4 walking footpaths |
+| transfers | 163 — 123 same-station interchange times + 40 walking footpaths |
 
 ## What Phase 3 produces
 
@@ -63,6 +65,10 @@ option 2: depart 09:03:00, arrive 09:44:00 (41m, 1 transfer)
 
 oracle: TD-Dijkstra arrival 09:44:00; RAPTOR best 09:44:00  AGREE
 ```
+
+The feed passes the **MobilityData GTFS validator with zero errors**
+(`make validate`), so it is valid by the reference implementation's reading of
+the spec and not only by our own checks.
 
 Correctness is established by a cross-check, not by self-assertion: 1,000
 seeded random queries must give RAPTOR the same earliest arrival as the
@@ -119,8 +125,8 @@ machine specs and 1,000 seeded queries:
 
 | | RAPTOR | TD-Dijkstra |
 |---|---|---|
-| median | 116 us | 169 us |
-| p95 | 181 us | 428 us |
+| median | 267 us | 413 us |
+| p95 | 703 us | 1346 us |
 | allocs/op | 6 | 0 |
 
 Correctness match rate is printed beside the timings, because comparing two
@@ -151,6 +157,34 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
+## What the load test produces
+
+`make load` builds the engine, starts it, drives it with
+[k6](https://k6.io/) and fails the run if a threshold is breached, so it works
+as a CI gate rather than something a human reads. Results and method are in
+[docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
+
+The workload is a realistic mix — 75% station-to-station, 20% door-to-door,
+5% `/stops` — driven at a constant **arrival rate** rather than by a fixed
+number of virtual users, because a fixed-VU test backs off when the server
+slows down and never builds the queue you are trying to observe.
+
+| offered req/s | dropped | station p95 | door-to-door p95 | 5xx |
+|---|---|---|---|---|
+| 200 | 0 | 2.8 ms | 25.6 ms | 0 |
+| 1000 | 0 | 18.5 ms | 60.4 ms | 0 |
+| 1200 | 0 | 48.9 ms | 144.6 ms | 0 |
+| 1500 | 630 | 515.6 ms | 855.4 ms | 0 |
+
+Capacity is about **1,200 req/s** for this mix, the shared `Planner` and its
+`sync.Pool` scratch held up under concurrency, and the server **queues rather
+than failing** — not one 5xx below 2000 req/s.
+
+The unresolved part is stated rather than papered over: at the knee the server
+used only ~3.6 of 12 cores, so the ceiling is not CPU. Splitting the load
+across two k6 processes hit the same wall, so it is not the load generator
+either. Identifying it needs a profile, which has not been done.
+
 ## Quickstart
 
 Phase 1 needs only Python 3.12+ and the standard library; Phase 2 adds osmnx
@@ -170,7 +204,11 @@ make bench-walk # A* vs Dijkstra on the walking network
 make serve      # run the REST API on :8080
 make bench      # regenerate docs/BENCHMARKS.md
 make bench-go   # ns/op, B/op, allocs/op
+make validate   # check the feed with MobilityData's GTFS validator
 make report     # show the build's coverage + problem report
+make k6         # download the pinned k6 load-test tool
+make load       # load test the API at 200 req/s (fails on a threshold breach)
+make load-ramp  # climb the offered rate until something gives
 ```
 
 Phase 1 needs no dependencies and Phase 3 needs only Go 1.24+.
@@ -202,6 +240,8 @@ Reading guide:
   coverage, and five data-quality findings that shaped the design
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module layout and the design
   decisions, with the reasoning
+- [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) — what the API does under
+  concurrent load, how it was measured, and the one result I can't yet explain
 - [docs/LEARNING.md](docs/LEARNING.md) — the concepts, and the interview
   questions this phase should prepare you to answer
 

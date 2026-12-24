@@ -17,7 +17,7 @@ data and queries described here; nothing is quoted from a paper.
 | Stop times | 53095 |
 | GTFS routes | 9 |
 | RAPTOR routes | 375 |
-| Footpaths | 4 |
+| Footpaths | 40 |
 
 ## RAPTOR vs time-dependent Dijkstra
 
@@ -25,20 +25,20 @@ data and queries described here; nothing is quoted from a paper.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 114.9 us | 170.3 us | 1.48x |
-| p95 | 180.3 us | 429.1 us | 2.38x |
-| p99 | 223.8 us | 465.9 us | 2.08x |
-| mean | 110.4 us | 193.6 us | 1.75x |
-| min | 1.9 us | 28.3 us | |
-| max | 903.1 us | 804.4 us | |
+| median | 267.3 us | 413.0 us | 1.54x |
+| p95 | 703.0 us | 1346.1 us | 1.91x |
+| p99 | 1040.4 us | 2085.7 us | 2.00x |
+| mean | 302.4 us | 523.1 us | 1.73x |
+| min | 4.4 us | 59.9 us | |
+| max | 1446.2 us | 2866.3 us | |
 
 Work done per query:
 
 | RAPTOR | | TD-Dijkstra | |
 |---|---|---|---|
 | rounds | 3.7 | nodes settled | 1002 |
-| routes scanned | 655 | edges relaxed | 4612 |
-| stops visited | 7365 | | |
+| routes scanned | 659 | edges relaxed | 4639 |
+| stops visited | 7423 | | |
 
 **Correctness match rate: 100.0%** (1000 of 1000 queries agree on earliest arrival).
 
@@ -46,12 +46,12 @@ Work done per query:
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 102861 | 453 | 6 |
-| RAPTOR (fresh searcher per query) | 170878 | 43840 | 53 |
-| TD-Dijkstra (pooled searcher) | 189828 | 10 | 0 |
+| RAPTOR (pooled searcher) | 291231 | 471 | 7 |
+| RAPTOR (fresh searcher per query) | 580084 | 43849 | 53 |
+| TD-Dijkstra (pooled searcher) | 730683 | 43 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
-a `sync.Pool`: reusing one turns 53 allocations per query into 6.
+a `sync.Pool`: reusing one turns 53 allocations per query into 7.
 
 TD-Dijkstra's zero allocations are worth a note of their own. It first
 measured 3,361 allocations per query, all of them `container/heap`
@@ -62,19 +62,19 @@ algorithms rather than two libraries' calling conventions.
 
 ## A* vs Dijkstra on the walking network
 
-32297 nodes, 86562 directed edges. 256 seeded random node pairs at least 500 m apart; 98 are connected and timed, 158 lie in different components and are excluded.
+61729 nodes, 163368 directed edges. 256 seeded random node pairs at least 500 m apart; 68 are connected and timed, 188 lie in different components and are excluded.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 279.8 us | 616.1 us | 2.20x |
-| p95 | 1574.2 us | 1543.8 us | 0.98x |
-| mean | 465.9 us | 714.2 us | 1.53x |
-| nodes settled | 2279 | 7774 | 3.41x |
+| median | 1774.6 us | 1920.0 us | 1.08x |
+| p95 | 6365.5 us | 5490.8 us | 0.86x |
+| mean | 2459.8 us | 2404.6 us | 0.98x |
+| nodes settled | 5096 | 11290 | 2.22x |
 
-**Distances identical on 98 of 98 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
+**Distances identical on 68 of 68 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
 agreement is the evidence for that, not an assumption.
 
-> **A* wins at the median and loses in the tail.** It settles 3.4x fewer
+> **A* wins at the median and loses in the tail.** It settles 2.2x fewer
 > nodes, but each one costs a haversine -- four trig calls and a square
 > root -- against Dijkstra's addition and comparison. On the long
 > journeys that make up p95, the heuristic prunes proportionally less
@@ -83,9 +83,22 @@ agreement is the evidence for that, not an assumption.
 > assumed.
 
 
-## Door-to-door
+## Door-to-door planning
 
-Skipped: 59 stop(s) are more than 500 m from the walking network: [ASANGAON ATGAON BADLAPUR BAMANDONGRI BELAPUR_CBD BHAYANDAR BHIVPURI_ROAD BORIVALI DAHANU_ROAD DAHISAR DIVA_JN DOLAVLI DOMBIVLI GHATKOPAR GOREGAON JUINAGAR KANDIVALI KARJAT KASARA KELAVLI KELVE_ROAD KHADAVLI KHANDESHWAR KHARDI KHARGHAR KHARKOPAR KHOPOLI KOPAR KOPARKHAIRNE LOWJEE MALAD MANASAROVAR MIRA_ROAD MUMBRA NAIGAON NALLA_SOPARA NERAL NERUL PALASDHARI PALGHAR PANVEL RAM_MANDIR SANPADA SAPHALE SEAWOOD_DARAVE_KARAVE SHELU TARGHAR THAKURLI THANSIT TITWALA TURBHE UMBERMALI UMROLI_ROAD VAITARANA VANGANI VANGAON VASAI_ROAD VASHI VASIND]; the walk graph does not cover them
+100 jittered coordinate pairs near real stations, 09:00 on a weekday. 83 returned a journey; 4 were outside the walking network. The walk graph reaches 121 of 123 stations.
+
+| | |
+|---|---|
+| median | 2566.0 us |
+| p95 | 26706.6 us |
+| p99 | 36248.8 us |
+| max | 37461.5 us |
+| walk nodes settled per plan | 1328 |
+| RAPTOR routes scanned per plan | 611 |
+
+A plan is several A* searches plus one multi-source RAPTOR run, so it
+costs more than a bare stop-to-stop query -- that is the price of
+starting from an address rather than a platform.
 
 
 ---

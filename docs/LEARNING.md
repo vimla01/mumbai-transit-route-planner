@@ -216,10 +216,17 @@ ran from 1.03× to **3.21×**:
 - Kurla ↔ Tilaknagar: 1,167 m apart, **3,606 m on foot** (around a rail yard)
 - Parel ↔ Prabhadevi: 290 m apart, 322 m on foot (1.11× — no barrier between them)
 
-Consequence: a 1 km walking cap admits only **two** interchanges out of 28
+Consequence: a 1 km walking cap admitted only **two** interchanges out of 28
 candidate pairs. Straight-line distance would have predicted far more. This is
-exactly why the footpaths are routed on a real network instead of estimated
-from coordinates — and why the cap is a flag with the measured table behind it.
+exactly why footpaths are routed on a real network instead of estimated from
+coordinates.
+
+The cap was later raised to **1,300 m** — about a 17-minute walk — on that
+evidence, which admits 14 interchanges including Matunga ↔ Matunga Road. The
+number was chosen by looking at the measured distribution of real walking
+distances, not by picking a rounder figure. A benchmark-shaped lesson in a
+data-shaped place: the default that sounds reasonable and the default the data
+supports are different numbers.
 
 ## Mistakes worth remembering
 
@@ -805,3 +812,231 @@ never the only signal: walking legs are dashed and thinner regardless.
 - Docker multi-stage builds: Go binary plus static assets in one small image
 - GitHub Actions: caching Go modules and npm, and running the pipeline tests
 - k6 or vegeta against `make serve`, which is the measurement Phase 6 is missing
+
+---
+
+# Independent validation
+
+## The concept worth keeping
+
+**Your own validator tests your own understanding.** `build_gtfs.py` checks
+monotonic times, referential integrity and plausible durations — every one of
+those is a rule I decided mattered. If I had misread the GTFS specification,
+my checks would enforce the misreading faithfully and report a clean build.
+
+The only way out of that loop is a validator somebody else wrote. The
+MobilityData validator is the reference implementation; running it is the
+difference between "valid by our rules" and "valid". It found three real
+defects our 169 tests could not, because none of them was a rule we knew to
+write.
+
+## Accepted lists, or: how not to neuter a validator
+
+A validator you run and then ignore is decoration. The pattern here: every
+notice must either be **fixed** or appear in an `ACCEPTED` dict **with a
+written reason**, and anything not in that dict fails the run. A test asserts
+that no acceptance is shorter than a sentence, and a second test forbids ever
+accepting the structural codes (`foreign_key_violation`,
+`missing_required_field`, and friends) however noisy they become.
+
+That is what stops the familiar-noise problem: without it, the twenty-third
+`unknown_column` trains you to skim, and the one new error scrolls past.
+
+## Likely interview questions
+
+**You wrote your own validation. Why run someone else's too?**
+Because mine encodes my reading of the spec. If that reading is wrong, my
+checks enforce the error and report success. An independent implementation is
+the only thing that can catch a misunderstanding rather than a mistake. It
+found three real defects — an over-long `route_short_name`, inconsistent
+casing, and a missing contact URL — none of which I would have thought to test.
+
+**The brief said gtfs-kit. Why MobilityData?**
+Because gtfs-kit removed its validator in v11 and its own docs now point at
+MobilityData's. I still use gtfs-kit as a second structural reader — a
+different library parsing the feed and agreeing on every row count is
+independent evidence the writer is sane — but pinning an old release to
+resurrect a weaker, unmaintained checker would have been the worse choice. I'd
+rather deviate from the brief and say why than follow it into a dead end.
+
+**You accepted 28 notices. Isn't that just silencing the tool?**
+It would be if acceptance were silent. Each one is a dict entry with a reason
+in prose, anything unfamiliar fails the run, and the structural codes can never
+be accepted at all. The accepted set is a record of decisions, not a mute
+button — and it is reviewable in a diff.
+
+**Which accepted notice are you least comfortable with?**
+`unknown_file` for `walk_nodes.txt` and `walk_edges.txt`. They genuinely are
+not GTFS, and the clean fix is a separate directory with its own flag on the
+engine. I left them because it would mean threading a second path through the
+loader, the CLI, the server and the planner for a cosmetic gain. If the feed
+were ever published for others to consume, I would move them first.
+
+---
+
+# Load testing
+
+Phase 6 benchmarked one query at a time, in process. It left one question
+open, and it was the one most likely to matter: the `Planner` is shared by
+every request and its scratch space comes from `sync.Pool`s, so what happens
+when requests arrive at once? `make load` answers that. Full results and
+method are in `docs/LOAD_TESTING.md`.
+
+## Concepts
+
+### Open vs closed load models
+
+This is the idea that makes or breaks a load test, and it is easy to get
+wrong.
+
+A **closed** model fixes the number of virtual users. Each one waits for its
+response before sending the next request. That means when the server slows
+down, the test sends *fewer* requests per second — the load generator backs
+off, the queue never builds, and the overload behaviour you were trying to
+find never happens. You end up measuring a system that politely paces itself.
+
+An **open** model fixes the *arrival rate*. Requests are issued on a schedule
+regardless of whether earlier ones have come back, so the queue is allowed to
+grow. Real users behave this way: nobody waits for your p99 before deciding to
+open the app.
+
+Closed models aren't wrong — they model a fixed pool of clients, like a
+connection pool or a batch worker. They're just wrong for a public HTTP API.
+This test uses k6's `constant-arrival-rate` and `ramping-arrival-rate`.
+
+The corollary is that **dropped iterations are the most important number in
+the output**. If the generator could not start a request on schedule, the
+offered rate was never actually delivered, and every latency figure in that
+run is an understatement. A load test that reports a beautiful p95 while
+silently dropping a third of its iterations is worse than no test.
+
+### Little's Law, and why it sizes the VU pool
+
+Concurrency = arrival rate × latency. At 200 req/s and 5 ms, you need one
+busy VU. This is why the steady scenario preallocates VUs from the rate
+rather than guessing: if k6 has to allocate more mid-run, the allocation shows
+up as a latency spike caused by *the load generator*, and you spend an hour
+chasing a bug in your server that was never there.
+
+It is also the sanity check on the results. At 600 req/s the run peaked at 6
+VUs — 600 × ~4.3 ms ≈ 2.6, same order. If the observed concurrency had been
+wildly off, the test would have been measuring something other than what it
+claimed.
+
+### Thresholds turn a load test into a gate
+
+A load test whose output a human reads is a thing that gets run once and then
+rots. Encoding the expectation as a threshold makes it a pass/fail check that
+exits non-zero, which is the difference between "I measured this in October"
+and "this is still true."
+
+Two details matter. **Split thresholds by request kind.** A door-to-door query
+does roughly 10× the work of a station-to-station one, so a single aggregate
+p95 over a mixed workload moves whenever the *mix* changes — it measures the
+test, not the server. **And set them from measurement, with headroom.** The
+limits here are ~5–10× the observed values, which sounds lax but is the point:
+this runs on a laptop next to a browser, and a threshold that fails for
+unrelated reasons gets deleted within a week.
+
+### Measure what the server did, not just how long it took
+
+Latency alone can't tell you two runs are comparable. A server returning "no
+journey found" for everything looks *fast*. So the script records work
+counters pulled from the response: journeys returned, RAPTOR rounds, walk
+nodes settled, and the share of empty results — with a threshold on the last
+one, asserting the run was actually routing.
+
+`lokal_walk_nodes_settled` turned out to be the most useful of them. It sits
+at 0 for station queries and p95 ≈1,300 for door-to-door, which is direct
+confirmation that the two request kinds exercise the paths they're supposed
+to, rather than something being silently short-circuited.
+
+### Expected failures have to be taught to the tool
+
+k6 treats every 4xx as a failed request. A door-to-door query near Diva Jn or
+Mumbra correctly returns 422 — those stations have no OSM pedestrian network
+near them — so the default would have produced a permanent background failure
+rate, under which a real 5xx would be invisible.
+
+`http.setResponseCallback(http.expectedStatuses(200, 422))` keeps
+`http_req_failed` meaning "the server broke", and the 422 rate is recorded as
+its own metric so a coverage regression still shows up. The general lesson:
+when a signal is noisy by design, fix the definition of the signal rather than
+raising the threshold until it stops complaining.
+
+## What it found
+
+Capacity is **~1,200 req/s** for this mix before the queue outgrows the
+drain. Below that, nothing drops. Above it, latency goes superlinear.
+
+Two results worth remembering:
+
+**The server queues rather than failing.** Not one 5xx below 2000 req/s, even
+with a 6,698-request backlog. The `http.TimeoutHandler` only starts shedding
+at roughly 3× capacity. For a read-only API that is exactly right.
+
+**The pools held.** No errors, no starvation. When demand exceeded supply the
+`sync.Pool` just allocated, which is what it's for.
+
+## The thing I can't yet explain
+
+At the knee the server used ~3.6 of 12 cores and k6 ~2.2, leaving about half
+the machine idle. So the ceiling is **not CPU**, and this test doesn't say
+what it is.
+
+It isn't the load generator either, and I checked rather than assumed:
+splitting the same 1500 req/s across two independent k6 processes gave 620
+dropped iterations against 630 for one — the same wall, so it belongs to the
+server. (Tail latency did improve when split, so the latency numbers *above*
+the knee are pessimistic; the capacity number isn't.)
+
+Finding the cause needs a profile, not another load test — `net/http/pprof`
+during a 1200 req/s run. Suspects: the per-request goroutine and response
+buffer `http.TimeoutHandler` allocates, GC pressure from JSON encoding,
+loopback TCP. **Unmeasured today, and I'd rather say so than guess.**
+
+## Likely interview questions
+
+**Why not just run 100 virtual users and see what happens?**
+Because that's a closed model: each VU waits for its response, so if the
+server slows down the test sends fewer requests and the queue never builds.
+It measures a system that paces itself to whatever the server can manage,
+which is the opposite of what overload testing is for. Fixing the arrival
+rate instead lets the queue grow, which is what real traffic does.
+
+**What's the first number you look at in the output?**
+Dropped iterations. If the generator couldn't keep the schedule, the offered
+rate wasn't delivered and every latency percentile below is an understatement.
+It's the threshold I'd never relax.
+
+**How did you choose the thresholds?**
+Measured first, then set them at roughly 5–10× with headroom, split per
+request kind. Splitting matters because door-to-door does ~10× the work of a
+station query, so an aggregate p95 would drift whenever the mix changed and
+tell me nothing about the server.
+
+**Your load test shows the server maxing at 1200 req/s on 12 cores. Isn't
+that slow?**
+It's suspicious, which is why I didn't stop there. The server used ~3.6 cores
+at that point, so it isn't CPU-bound, and I ruled out the load generator by
+splitting the load across two k6 processes and hitting the same wall. What I
+haven't done is profile it, so I don't know the cause yet. The honest answer
+is that 1200 req/s is a floor I can defend and not a limit I understand.
+
+**Why is the load generator on the same machine a problem?**
+It competes for the same cores — k6 used about 2.2 of 12 at the knee — so
+every figure is a lower bound on what the engine would do with a generator
+elsewhere. It also distorts tail latency more than capacity, which is why I
+trust the ~1200 req/s number more than the p99s around it.
+
+**What doesn't this test tell you?**
+Anything about sustained behaviour — the longest run is 100 seconds, so a slow
+leak or unbounded pool growth wouldn't show. Also nothing about real network
+latency, TLS, or cold start after a deploy. It's a concurrency test, not a
+soak test.
+
+**You seeded the random query generator. Why bother?**
+So iteration *n* issues the same query in every run, whatever the VU count.
+Otherwise two runs draw different queries and a latency difference can't be
+told apart from a difference in the workload — you lose the ability to say
+whether a change made anything faster.
