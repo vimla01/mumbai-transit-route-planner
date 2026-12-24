@@ -978,22 +978,80 @@ at roughly 3× capacity. For a read-only API that is exactly right.
 **The pools held.** No errors, no starvation. When demand exceeded supply the
 `sync.Pool` just allocated, which is what it's for.
 
-## The thing I can't yet explain
+## The thing I got wrong, and what the profile said
 
-At the knee the server used ~3.6 of 12 cores and k6 ~2.2, leaving about half
-the machine idle. So the ceiling is **not CPU**, and this test doesn't say
-what it is.
+I first wrote that the ceiling was **not CPU**, because at the knee the server
+used ~3.6 of 12 cores and k6 ~2.2, leaving half the machine apparently idle.
+I listed three suspects: the per-request goroutine and buffer
+`http.TimeoutHandler` allocates, GC pressure from JSON encoding, and loopback
+TCP.
 
-It isn't the load generator either, and I checked rather than assumed:
-splitting the same 1500 req/s across two independent k6 processes gave 620
-dropped iterations against 630 for one — the same wall, so it belongs to the
-server. (Tail latency did improve when split, so the latency numbers *above*
-the knee are pessimistic; the capacity number isn't.)
+**The conclusion was wrong and all three suspects were wrong.** Both errors are
+worth keeping, because they're the same class of mistake twice: trusting a
+number without checking what it measures.
 
-Finding the cause needs a profile, not another load test — `net/http/pprof`
-during a 1200 req/s run. Suspects: the per-request goroutine and response
-buffer `http.TimeoutHandler` allocates, GC pressure from JSON encoding,
-loopback TCP. **Unmeasured today, and I'd rather say so than guess.**
+### Error one: `%CPU` is not throughput
+
+`%CPU` counts *time scheduled on a core*. It says nothing about work done —
+and this machine's cores are not interchangeable. An i5-1334U is 2
+performance cores (4.6 GHz, hyperthreaded) plus 8 efficiency cores (3.4 GHz)
+in a 15 W package. A thread parked on a throttled E-core reports 100% CPU
+while doing a fraction of a P-core's work.
+
+Measured, the machine's parallel speedup for the engine's hottest operation
+tops out at **4.7x a single core at 12 workers**, not 12x. So "3.4 cores for
+the server plus 2.2 for the generator" was close to saturating the box, not
+leaving it idle. The ceiling *is* throughput — I was reading the wrong meter.
+
+The sub-lesson: my first version of that scaling table ran ascending with no
+cooldown, and showed throughput peaking at 8 workers then collapsing to 1.5x
+at 12. That would have produced a confident write-up about Go scheduler
+collapse on hybrid CPUs. It was heat. Running the levels in descending order
+with a 20 s gap gives a clean monotonic curve. Third time in this project a
+benchmark artifact nearly became a finding.
+
+### Error two: guessing where time goes
+
+The profile took ten minutes and settled it. 30 s at 1200 req/s:
+
+| | share of server CPU |
+|---|---|
+| `walk.Searcher.search` (A\*) | **61.2%** |
+| `spatial.HaversineM` | **30.2%** |
+| `raptor.Searcher.Search` | 17.6% |
+| `encoding/json` | 1.8% |
+| `runtime.mallocgc` | 1.1% |
+
+The A\* heuristic dominates: `Graph.StraightLineM` is 28.3% of all server CPU,
+92% of it inside `HaversineM`. Roughly **27% of everything this server does is
+trig** — `math.Sin` 11.2%, `math.Asin` 10.2%, `math.Cos` ~5.8%.
+
+Meanwhile `TimeoutHandler` was 6.7% of allocated *bytes* and negligible CPU,
+JSON was 1.8%, and GC was 1.1%. I would have spent a day optimising things
+worth under 3% combined.
+
+What makes this satisfying is that it's the Phase 6 result from the other
+direction. The benchmark already said A\* settles 3.4x fewer nodes but loses
+at p95 because "the haversine heuristic costs four trig calls per node where
+Dijkstra costs an addition." I wrote that sentence and still didn't predict
+the hot spot. A micro-benchmark told me the shape; only the profile told me
+the magnitude.
+
+### What I'd do next
+
+Cheapen the heuristic. An equirectangular approximation needs one `cos`
+precomputed per search instead of three trig calls plus an `asin` per node
+popped. The constraint is admissibility — A\* is only correct if the heuristic
+never *over*estimates — so it needs a safety factor and re-verification
+against the oracle and `Graph.checkEdgeLengths`. Worth ~20-25% of server CPU
+if it holds, and it wouldn't change how many nodes get settled, which
+`lokal_walk_nodes_settled` already records. That means the load test can tell
+a real win from an accidentally easier workload.
+
+Second: `spatial.Grid.Nearest` allocates 580,503 objects (~11 per request,
+~23% of bytes), almost certainly a result slice that could be pooled the way
+the searchers already are.
+
 
 ## Likely interview questions
 
@@ -1017,11 +1075,34 @@ tell me nothing about the server.
 
 **Your load test shows the server maxing at 1200 req/s on 12 cores. Isn't
 that slow?**
-It's suspicious, which is why I didn't stop there. The server used ~3.6 cores
-at that point, so it isn't CPU-bound, and I ruled out the load generator by
-splitting the load across two k6 processes and hitting the same wall. What I
-haven't done is profile it, so I don't know the cause yet. The honest answer
-is that 1200 req/s is a floor I can defend and not a limit I understand.
+That framing contains the mistake I made. They aren't 12 equivalent cores —
+it's 2 performance cores and 8 efficiency cores in a 15 W laptop chip, and
+measured, its parallel speedup tops out at 4.7x single-core, not 12x. The
+server plus the load generator were close to saturating it. The profile then
+showed 61% of server CPU in the A\* walk search and 27% in trig inside the
+heuristic, so the bottleneck is real work, in a place I can point at.
+
+**Walk me through how you found that.**
+`net/http/pprof` behind an opt-in flag, on its own listener, driving the API
+at the knee with k6 and capturing a 30 s CPU profile from the steady state.
+Separate listener for two reasons: the API wraps handlers in a 5 s
+`TimeoutHandler`, which would truncate a 30 s profile every time, and
+`/debug/pprof` shouldn't be reachable through the public router at all.
+
+**Why is the profiler's own overhead not a problem?**
+It is, a bit — the profiled run dropped 859 iterations at a rate that was
+clean without profiling, which is about the 5% you'd expect. That's fine for
+*attribution*, which is what a profile is for. It's not fine for capacity
+numbers, so those come from unprofiled runs. Same reason block and mutex
+profiling sit behind a second flag: they record every blocking event and would
+change the thing being measured.
+
+**What surprised you?**
+How wrong my guesses were. I'd named `TimeoutHandler`, JSON encoding and
+loopback TCP. They came to 6.7% of allocated bytes, 1.8% of CPU and 1.1% of
+CPU respectively. I'd have spent a day optimising things worth under 3%
+combined, and the actual answer — the haversine heuristic — was something
+Phase 6 had already told me about in a sentence I wrote myself.
 
 **Why is the load generator on the same machine a problem?**
 It competes for the same cores — k6 used about 2.2 of 12 at the knee — so

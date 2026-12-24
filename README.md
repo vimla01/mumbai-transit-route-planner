@@ -180,10 +180,27 @@ Capacity is about **1,200 req/s** for this mix, the shared `Planner` and its
 `sync.Pool` scratch held up under concurrency, and the server **queues rather
 than failing** — not one 5xx below 2000 req/s.
 
-The unresolved part is stated rather than papered over: at the knee the server
-used only ~3.6 of 12 cores, so the ceiling is not CPU. Splitting the load
-across two k6 processes hit the same wall, so it is not the load generator
-either. Identifying it needs a profile, which has not been done.
+`make profile` then captures `net/http/pprof` profiles while the API is driven
+at the knee, which answered where the ceiling comes from — and corrected a
+wrong guess. I had read "3.6 of 12 cores busy" as proof the server was not
+CPU-bound. But an i5-1334U is 2 performance cores plus 8 efficiency cores at
+15 W, and measured, its parallel speedup tops out at **4.7x single-core, not
+12x**; the box was close to saturated. The profile located the real cost:
+
+| | share of server CPU |
+|---|---|
+| `walk.Searcher.search` (A\*) | **61.2%** |
+| `spatial.HaversineM` | **30.2%** |
+| `raptor.Searcher.Search` | 17.6% |
+| `encoding/json` | 1.8% |
+| `runtime.mallocgc` | 1.1% |
+
+Roughly **27% of all server CPU is trig inside the A\* heuristic** — the same
+cost Phase 6 found from the other direction when A\* lost at p95 despite
+settling 3.4x fewer nodes. The three things I had guessed at instead
+(`http.TimeoutHandler`, JSON encoding, loopback TCP) came to under 3% of CPU
+combined. The measured next step is a cheaper, still-admissible heuristic;
+see [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
 
 ## Quickstart
 
@@ -209,6 +226,7 @@ make report     # show the build's coverage + problem report
 make k6         # download the pinned k6 load-test tool
 make load       # load test the API at 200 req/s (fails on a threshold breach)
 make load-ramp  # climb the offered rate until something gives
+make profile    # capture pprof profiles while under load
 ```
 
 Phase 1 needs no dependencies and Phase 3 needs only Go 1.24+.

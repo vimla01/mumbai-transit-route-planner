@@ -16,6 +16,7 @@ make k6            # download the pinned k6 (data/raw/, gitignored)
 make load-smoke    # 40 iterations, 1 VU -- proves the script works
 make load          # 200 req/s for 60s -- the measurement run
 make load-ramp     # climb the rate until something gives
+make profile       # drive it at the knee and capture pprof profiles
 ```
 
 `make load` builds the engine, starts it, waits for `/health`, runs the
@@ -111,23 +112,134 @@ designed to do.
 Phase 6 measured in process. Two A* searches over a 61,729-node walk graph
 dominate; RAPTOR itself is the cheap part.
 
-### The open question
+### Where the ceiling comes from
 
-At the knee the server was using ~3.6 cores and k6 ~2.2, leaving about **6 of
-12 cores idle**. So the ceiling is *not* raw CPU, and this test does not say
-what it is.
+An earlier version of this page said the ceiling was "not CPU" because the
+server used only ~3.6 of 12 cores at the knee. **That was wrong**, and the
+profile below says why. The error is recorded rather than quietly edited out,
+because the mistake is the instructive part: `%CPU` counts *time scheduled on
+a core*, which on this chip is not the same as work done.
 
-It is not the load generator either. Splitting the same 1500 req/s across two
-independent k6 processes produced 620 dropped iterations against 630 for a
-single process — the same wall, so the limit belongs to the server. (Tail
-latency did improve when split, so the latency figures *above* the knee are
-pessimistic; the capacity figure is not.)
+This is a **13th Gen i5-1334U**: 10 cores / 12 threads, but only **2
+performance cores** (4.6 GHz, hyperthreaded) and **8 efficiency cores**
+(3.4 GHz), in a 15 W mobile package. Those twelve "cores" are not twelve
+cores' worth of throughput.
 
-Finding the actual cause needs a profile, not another load test:
-`net/http/pprof` on the server during a 1200 req/s run. Plausible suspects, in
-no particular order, are the per-request goroutine and response buffer that
-`http.TimeoutHandler` allocates, GC pressure from JSON encoding, and loopback
-TCP. **This is the next thing to do, and it is unmeasured today.**
+Measured directly — the engine's hottest operation (haversine) at increasing
+parallelism, run in descending order with a 20 s cooldown between levels so
+heat does not leak from one measurement into the next:
+
+| workers | Mops/s | speedup vs 1 |
+|---|---|---|
+| 1 | 18.9 | 1.00x |
+| 2 | 37.3 | 1.97x |
+| 4 | 47.7 | 2.52x |
+| 6 | 62.2 | 3.29x |
+| 8 | 73.8 | 3.90x |
+| 10 | 84.0 | 4.44x |
+| 12 | 88.8 | **4.70x** |
+
+**The machine's real parallel ceiling is about 4.7x a single core, not 12x.**
+So a server using "3.4 cores" of CPU time alongside a generator using "2.2"
+was not leaving the box half idle — between them they were close to saturating
+what this chip can actually deliver.
+
+> A warning about that table. Run *ascending* with no cooldown, it instead
+> shows throughput peaking at 8 workers and collapsing to 1.5x at 12 — which
+> would have supported a confident and completely wrong conclusion about
+> scheduler collapse. The chip was simply hot by the time the later levels
+> ran. Same lesson as the A\* retraction in `docs/BENCHMARKS.md`: a benchmark
+> is an experiment, and experiments have artifacts.
+
+The load generator is still not the limiter, which was checked rather than
+assumed: splitting the same 1500 req/s across two independent k6 processes
+produced 620 dropped iterations against 630 for a single process — the same
+wall. (Tail latency did improve when split, so the latency figures *above* the
+knee are pessimistic; the capacity figure is not.)
+
+## Profiling
+
+`make profile` drives the API at 1200 req/s and captures CPU, heap and
+goroutine profiles from `net/http/pprof`:
+
+```sh
+make profile                  # RATE=1200 by default
+go tool pprof -top -cum data/reports/cpu.pprof
+go tool pprof -http=:8081 data/reports/cpu.pprof
+```
+
+pprof is **opt-in** (`-pprof 127.0.0.1:6060`) and served on its own listener,
+not as a route on the API router. Two reasons, both of which bite in practice:
+
+1. The API wraps every handler in `http.TimeoutHandler` with a 5 s limit. A
+   CPU profile runs for 30 s by design, so mounted there it would be cut off
+   every time — and it would look like a broken profiler, not a timeout.
+2. `/debug/pprof/cmdline` leaks the command line and `/debug/pprof/profile` is
+   a free CPU-burn endpoint. On its own loopback port, no CORS change or route
+   typo can expose it by accident.
+
+Block and mutex profiling sit behind a second flag (`-pprof-contention`),
+because they record every blocking event and so change the throughput being
+measured. Capacity numbers and contention data have to come from separate runs.
+
+### What the profile says
+
+30 s at 1200 req/s, 100.65 s of samples (335% CPU). Two runs agreed within 1%.
+
+| | share of server CPU |
+|---|---|
+| `plan.Planner.Plan` | 86.4% |
+| &nbsp;&nbsp;`walk.Searcher.search` (A\*) | **61.2%** |
+| &nbsp;&nbsp;&nbsp;&nbsp;`spatial.HaversineM` | **30.2%** |
+| &nbsp;&nbsp;&nbsp;&nbsp;`walk.nodeHeap.pop` | 12.6% |
+| &nbsp;&nbsp;`raptor.Searcher.Search` | 17.6% |
+| `encoding/json` | 1.8% |
+| `runtime.mallocgc` | 1.1% |
+
+**The dominant cost is the A\* heuristic.** `Graph.StraightLineM` is 28.3% of
+all server CPU and 92% of that is `HaversineM`. Counting the trig directly,
+`math.Sin` 11.2% + `math.Asin` 10.2% + `math.Cos` ~5.8% means roughly **27% of
+everything this server does is transcendental functions in the heuristic**.
+
+That is the Phase 6 finding from the other direction. The benchmark said A\*
+settles 3.4x fewer nodes but loses at p95 because "the haversine heuristic
+costs four trig calls per node where Dijkstra costs an addition." Under
+concurrent load, that cost is 27% of the machine.
+
+**All three of my earlier suspects were wrong**, and it is worth recording by
+how much:
+
+| suspect | actual |
+|---|---|
+| `http.TimeoutHandler` goroutine + buffer | 6.7% of allocated *bytes*, negligible CPU |
+| GC pressure from JSON encoding | `mallocgc` 1.1%, `encoding/json` 1.8% |
+| loopback TCP | `net/http.(*conn).serve` 6.8% cumulative, which includes all of the above |
+
+The searcher pools are confirmed healthy: `walk.NewSearcher` does not appear
+in the top 60 allocation sites by object count, so across ~53,000 requests the
+pool served nearly all of them. The few allocations that do happen are
+consistent with `sync.Pool` being cleared at each GC, which is by design.
+
+### What to do about it, in priority order
+
+Neither of these has been done. They are measured next steps, not claims.
+
+1. **Cheapen the A\* heuristic.** An equirectangular approximation needs one
+   `cos` precomputed per search instead of three trig calls and an `asin` per
+   node popped. The catch is admissibility: A\* is only correct if the
+   heuristic never *over*estimates, so it needs a safety factor and
+   re-verification against the oracle and `Graph.checkEdgeLengths`. Worth
+   roughly 20-25% of server CPU if it holds.
+2. **Stop `spatial.Grid.Nearest` allocating.** It accounts for 580,503
+   allocated objects — 11.6% of all objects, ~23% of bytes, about 11 per
+   request — almost certainly a result slice that could be caller-provided or
+   pooled the way the searchers already are.
+
+A useful property of the first: it would make A\* faster *without* changing
+how many nodes it settles, which is exactly the variable
+`lokal_walk_nodes_settled` already records — so the load test can tell a real
+win from an accidentally easier workload.
+
 
 ## Thresholds
 
