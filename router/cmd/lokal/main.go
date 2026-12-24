@@ -33,23 +33,25 @@ import (
 
 func main() {
 	var (
-		feedDir = flag.String("feed", "../data/gtfs", "directory holding the GTFS feed")
-		from    = flag.String("from", "", "origin stop_id")
-		to      = flag.String("to", "", "destination stop_id")
-		depart  = flag.String("depart", "09:00", "departure time HH:MM")
-		day     = flag.String("day", "weekday", "day of week, or weekday/weekend")
-		rounds  = flag.Int("rounds", raptor.DefaultMaxRounds, "maximum trips per journey")
-		list    = flag.Bool("stops", false, "list stop ids and exit")
-		fromAt  = flag.String("from-at", "", "origin as lat,lng (door-to-door routing)")
-		toAt    = flag.String("to-at", "", "destination as lat,lng (door-to-door routing)")
-		kAccess = flag.Int("k", plan.DefaultMaxAccessStations, "candidate stations per end")
-		maxWalk = flag.Float64("max-walk", plan.DefaultMaxAccessMetres, "longest street walk, metres")
-		oracle  = flag.Bool("oracle", false, "also run time-dependent Dijkstra and compare")
-		serve   = flag.Bool("serve", false, "run the HTTP API instead of a one-off query")
-		addr    = flag.String("addr", ":8080", "address to listen on with -serve")
-		cors    = flag.String("cors", "", "allow this browser origin (empty disables CORS)")
-		timeout = flag.Duration("timeout", api.DefaultTimeout, "per-request timeout with -serve")
-		verbose = flag.Bool("v", false, "verbose logging")
+		feedDir    = flag.String("feed", "../data/gtfs", "directory holding the GTFS feed")
+		from       = flag.String("from", "", "origin stop_id")
+		to         = flag.String("to", "", "destination stop_id")
+		depart     = flag.String("depart", "09:00", "departure time HH:MM")
+		day        = flag.String("day", "weekday", "day of week, or weekday/weekend")
+		rounds     = flag.Int("rounds", raptor.DefaultMaxRounds, "maximum trips per journey")
+		list       = flag.Bool("stops", false, "list stop ids and exit")
+		fromAt     = flag.String("from-at", "", "origin as lat,lng (door-to-door routing)")
+		toAt       = flag.String("to-at", "", "destination as lat,lng (door-to-door routing)")
+		kAccess    = flag.Int("k", plan.DefaultMaxAccessStations, "candidate stations per end")
+		maxWalk    = flag.Float64("max-walk", plan.DefaultMaxAccessMetres, "longest street walk, metres")
+		oracle     = flag.Bool("oracle", false, "also run time-dependent Dijkstra and compare")
+		serve      = flag.Bool("serve", false, "run the HTTP API instead of a one-off query")
+		addr       = flag.String("addr", ":8080", "address to listen on with -serve")
+		cors       = flag.String("cors", "", "allow this browser origin (empty disables CORS)")
+		timeout    = flag.Duration("timeout", api.DefaultTimeout, "per-request timeout with -serve")
+		verbose    = flag.Bool("v", false, "verbose logging")
+		pprofAddr  = flag.String("pprof", "", "serve pprof on this address, e.g. 127.0.0.1:6060 (empty disables it)")
+		pprofBlock = flag.Bool("pprof-contention", false, "also profile blocking and mutex contention (adds overhead; skews throughput)")
 	)
 	flag.Parse()
 
@@ -58,6 +60,12 @@ func main() {
 		level = slog.LevelInfo
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	// Opt-in only. See pprof.go for why this is a separate listener rather
+	// than a route on the API router.
+	if *pprofAddr != "" {
+		startPprof(*pprofAddr, *pprofBlock, log)
+	}
 
 	feed, stats, err := gtfs.Load(*feedDir, log)
 	if err != nil {

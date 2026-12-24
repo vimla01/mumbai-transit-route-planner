@@ -118,6 +118,10 @@ load: ## Load test at a constant rate: make load RATE=200 DURATION=60s
 load-ramp: ## Climb the offered rate until something gives: make load-ramp PEAK=2000
 	SCENARIO=ramp PEAK=$(or $(PEAK),1500) ./load/run.sh
 
+.PHONY: profile
+profile: ## Capture CPU/heap profiles while under load: make profile RATE=1200
+	RATE=$(or $(RATE),1200) ./load/profile.sh
+
 .PHONY: validate
 validate: venv ## Validate the feed with MobilityData's GTFS validator (needs Java)
 	$(VPY) -m pipeline.validate_feed
