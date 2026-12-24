@@ -14,7 +14,7 @@ export PYTHONPATH := .
 
 .PHONY: help
 help: ## Show this help
-	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
+	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
 	  | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: fetch
@@ -59,11 +59,18 @@ walkgraph-adopt: ## Stamp existing walk-graph caches as current (migration only)
 walkgraph-dry: ## Show walk graph batches and area without downloading
 	$(VPY) -m pipeline.build_walk_graph --dry-run
 
+# A lat,lng contains a comma, and $(or ...) splits its arguments on commas --
+# so $(or $(FROM),19.028,72.837) passes "19.028" and drops the longitude.
+# Plain ?= defaults avoid the function entirely.
+FROM ?= 19.0280,72.8370
+TO   ?= 18.9340,72.8270
+AT   ?= 09:00
+DAY  ?= weekday
+
 .PHONY: door
 door: ## Door-to-door query: make door FROM=19.028,72.837 TO=18.934,72.827
 	cd $(ROUTER) && $(GO) run ./cmd/lokal -feed ../data/gtfs \
-	  -from-at $(or $(FROM),19.0280,72.8370) -to-at $(or $(TO),18.9340,72.8270) \
-	  -depart $(or $(AT),09:00) -day $(or $(DAY),weekday)
+	  -from-at "$(FROM)" -to-at "$(TO)" -depart "$(AT)" -day "$(DAY)"
 
 .PHONY: serve
 serve: ## Run the REST API: make serve ADDR=:8080 CORS=http://localhost:5173
@@ -95,6 +102,30 @@ bench-go: ## Go benchmarks: ns/op, allocs/op, custom work counters
 bench-walk: ## Benchmark A* against plain Dijkstra on the walking network
 	cd $(ROUTER) && $(GO) test ./internal/walk/ -run XXX -bench . -benchmem
 
+.PHONY: k6
+k6: ## Download the pinned k6 load-test tool into data/raw/ (gitignored)
+	./load/install_k6.sh
+
+.PHONY: load-smoke
+load-smoke: ## Load test: 40 iterations, 1 VU -- checks the script, not the speed
+	SCENARIO=smoke ./load/run.sh
+
+.PHONY: load
+load: ## Load test at a constant rate: make load RATE=200 DURATION=60s
+	SCENARIO=steady RATE=$(or $(RATE),200) DURATION=$(or $(DURATION),60s) ./load/run.sh
+
+.PHONY: load-ramp
+load-ramp: ## Climb the offered rate until something gives: make load-ramp PEAK=2000
+	SCENARIO=ramp PEAK=$(or $(PEAK),1500) ./load/run.sh
+
+.PHONY: validate
+validate: venv ## Validate the feed with MobilityData's GTFS validator (needs Java)
+	$(VPY) -m pipeline.validate_feed
+
+.PHONY: validate-strict
+validate-strict: venv ## Validate, treating warnings as failures too
+	$(VPY) -m pipeline.validate_feed --strict
+
 .PHONY: suggest-aliases
 suggest-aliases: ## Build, printing alias candidates for any unmatched station
 	$(PYTHON) -m pipeline.build_gtfs --suggest-aliases
@@ -124,14 +155,14 @@ router-vet: ## gofmt check and go vet the routing engine
 	cd $(ROUTER) && $(GO) vet ./...
 
 .PHONY: route
-route: ## Example query: make route FROM=ANDHERI TO=CSMT AT=09:00
+route: ## Example query: make route ROUTE_FROM=ANDHERI ROUTE_TO=CSMT AT=09:00
 	cd $(ROUTER) && $(GO) run ./cmd/lokal -feed ../data/gtfs \
-	  -from $(or $(FROM),ANDHERI) -to $(or $(TO),CSMT) \
-	  -depart $(or $(AT),09:00) -day $(or $(DAY),weekday) -oracle
+	  -from "$(or $(ROUTE_FROM),ANDHERI)" -to "$(or $(ROUTE_TO),CSMT)" \
+	  -depart "$(AT)" -day "$(DAY)" -oracle
 
 .PHONY: report
 report: ## Show the last build report
-	@cat data/gtfs/BUILD_REPORT.txt
+	@cat data/reports/gtfs_build.txt
 
 .PHONY: clean
 clean: ## Remove the generated feed and router build output (keeps raw data)
