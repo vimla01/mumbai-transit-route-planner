@@ -231,10 +231,19 @@ func runDoorToDoor(
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	planner, err := plan.NewPlanner(feed, graph)
+	// Same tolerance as the server: a station with no walkable street near it
+	// should not stop every other journey from being planned. The warning says
+	// which ones, so a thin patch of the walk graph is visible rather than
+	// silently producing "no journey found" near those stations.
+	planner, err := plan.NewPlannerWithOptions(feed, graph,
+		plan.PlannerOptions{AllowPartialCoverage: true})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
+	}
+	if cov := planner.Coverage(); !cov.Complete() {
+		fmt.Fprintf(os.Stderr, "warning: walk graph covers %d of %d stations (missing %v)\n",
+			cov.Covered, cov.Total, cov.Uncovered)
 	}
 	origin, err := parsePoint(fromAt)
 	if err != nil {

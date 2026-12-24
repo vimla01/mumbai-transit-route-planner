@@ -343,8 +343,14 @@ class RealDataGoldenTest(unittest.TestCase):
         self.assertEqual(sorted(dadar[0]["lokal_lines"].split("|")), ["C", "W"])
 
     def test_dadar_has_the_longest_interchange_time(self):
-        transfers = {r["from_stop_id"]: int(r["min_transfer_time"])
-                     for r in read_rows(self.out / "transfers.txt")}
+        # Same-station rows only: a stop now also appears as the origin of
+        # footpath rows, and keying on from_stop_id alone would pick one of
+        # those instead of the interchange time.
+        transfers = {
+            r["from_stop_id"]: int(r["min_transfer_time"])
+            for r in read_rows(self.out / "transfers.txt")
+            if r["from_stop_id"] == r["to_stop_id"]
+        }
         self.assertEqual(transfers["DADAR"], 8 * 60)
         self.assertGreater(transfers["DADAR"], transfers["BORIVALI"])
 

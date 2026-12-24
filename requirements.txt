@@ -9,5 +9,9 @@
 # networkx>=3.3
 # shapely>=2.0
 #
-# Optional, for third-party GTFS validation:
-# gtfs-kit>=10.0
+# Phase 1 validation (make validate) uses an INDEPENDENT validator, so our
+# feed is checked against someone else's reading of the GTFS spec and not just
+# our own:
+#   gtfs-kit>=14          structural read; note it REMOVED its validator in v11
+#   MobilityData gtfs-validator  the reference implementation, a Java jar
+#                                fetched on demand into data/raw/

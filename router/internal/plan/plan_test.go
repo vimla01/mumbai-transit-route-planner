@@ -315,9 +315,21 @@ func TestParetoOptionsAreNotDominated(t *testing.T) {
 func TestRealNetworkAddressToAddress(t *testing.T) {
 	f := feedtest.LoadRealFeed(t)
 	g := feedtest.LoadRealWalkGraph(t)
-	p, err := plan.NewPlanner(f, g)
+	// Partial coverage, as the server runs: a couple of stations in sparsely
+	// mapped parts of Thane district have no walkable street within 500 m, and
+	// that must not stop every other journey being planned. The coverage is
+	// asserted separately below so a thin patch stays visible rather than
+	// being quietly tolerated.
+	p, err := plan.NewPlannerWithOptions(f, g,
+		plan.PlannerOptions{AllowPartialCoverage: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	cov := p.Coverage()
+	t.Logf("walk graph reaches %d of %d stations", cov.Covered, cov.Total)
+	if cov.Covered < cov.Total-3 {
+		t.Fatalf("walk graph only reaches %d of %d stations (missing %v); "+
+			"re-run `make walkgraph`", cov.Covered, cov.Total, cov.Uncovered)
 	}
 
 	// Two real Mumbai addresses: near Shivaji Park (Dadar) to near Churchgate.

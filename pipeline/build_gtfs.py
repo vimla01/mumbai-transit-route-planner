@@ -47,7 +47,16 @@ from .report import RunReport
 log = logging.getLogger("lokal.pipeline.build")
 
 AGENCY_ID = "IR-MUMBAI-SUBURBAN"
+
+#: Where someone who finds a problem in this feed can report it. The validator
+#: asks for a contact route, and a feed nobody can report a fault against is
+#: not much of a published artifact.
+FEED_URL = "https://github.com/vimla01/mumbai-transit-route-planner"
 ROUTE_TYPE_RAIL = 2
+
+#: Compact codes for route_short_name. GTFS wants a short, consistent-case
+#: badge; the readable description goes in route_long_name.
+_CLASS_CODE = {"slow": "S", "fast": "F", "semi-fast": "SF", "long-distance": "LD"}
 
 #: Default minimum transfer time where transfer_times.csv has no entry.
 DEFAULT_TRANSFER_MINUTES = 4
@@ -318,7 +327,11 @@ def build(
             {
                 "route_id": rid,
                 "agency_id": AGENCY_ID,
-                "route_short_name": f"{t.line_code} {label}",
+                # Short, uppercase and under 12 characters, as GTFS asks: this
+                # is the badge a rider sees, not a description. "W long-distance"
+                # was both too long and mixed-case, which the MobilityData
+                # validator flagged. The readable form lives in route_long_name.
+                "route_short_name": f"{t.line_code}-{_CLASS_CODE[label]}",
                 "route_long_name": f"{SUBURBAN_LINES.get(t.line_code, t.line_code)} ({label})",
                 "route_type": ROUTE_TYPE_RAIL,
                 "lokal_is_suburban": int(not t.attrs.is_long_distance),
@@ -500,11 +513,12 @@ def build(
     _write(
         out_dir / "feed_info.txt",
         ["feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_version",
-         "feed_start_date", "feed_end_date"],
+         "feed_start_date", "feed_end_date", "feed_contact_url"],
         [
             {
                 "feed_publisher_name": "Lokal (unofficial, educational)",
-                "feed_publisher_url": "https://github.com/",
+                "feed_publisher_url": FEED_URL,
+                "feed_contact_url": FEED_URL,
                 "feed_lang": "en",
                 "feed_version": version,
                 "feed_start_date": start.strftime("%Y%m%d"),
@@ -553,8 +567,13 @@ def main(argv: list[str] | None = None) -> int:
 
     text = report.render()
     print(text)
-    (args.out / "BUILD_REPORT.txt").write_text(text + "\n", encoding="utf-8")
-    (args.out / "BUILD_REPORT.json").write_text(report.to_json() + "\n", encoding="utf-8")
+    # The build report is ours, not part of the feed. Writing it into the GTFS
+    # directory made a validator treat it as an unknown file, which is fair:
+    # a feed directory should contain a feed.
+    reports = sources.REPO_ROOT / "data" / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "gtfs_build.txt").write_text(text + "\n", encoding="utf-8")
+    (reports / "gtfs_build.json").write_text(report.to_json() + "\n", encoding="utf-8")
 
     if not report.ok:
         log.error("build FAILED with %d error(s); see the report above", len(report.errors))

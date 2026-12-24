@@ -386,11 +386,15 @@ func runWalk(w func(string, ...any), g *walk.Graph, n int) {
 }
 
 func runDoorToDoor(w func(string, ...any), feed *gtfs.Feed, g *walk.Graph, n int) {
-	planner, err := plan.NewPlanner(feed, g)
+	// Partial coverage, as the server runs: a station with no walkable street
+	// near it should not stop the rest being measured.
+	planner, err := plan.NewPlannerWithOptions(feed, g,
+		plan.PlannerOptions{AllowPartialCoverage: true})
 	if err != nil {
 		w("\n## Door-to-door\n\nSkipped: %v\n\n", err)
 		return
 	}
+	cov := planner.Coverage()
 	// Sample coordinates near real stops, jittered, so the points are places a
 	// person could plausibly be rather than uniform over a bounding box that
 	// is mostly sea.
@@ -433,7 +437,8 @@ func runDoorToDoor(w func(string, ...any), feed *gtfs.Feed, g *walk.Graph, n int
 
 	w("\n## Door-to-door planning\n\n")
 	w("%d jittered coordinate pairs near real stations, 09:00 on a weekday. ", len(pts))
-	w("%d returned a journey; %d were outside the walking network.\n\n", ok, failed)
+	w("%d returned a journey; %d were outside the walking network. ", ok, failed)
+	w("The walk graph reaches %d of %d stations.\n\n", cov.Covered, cov.Total)
 	w("| | |\n|---|---|\n")
 	w("| median | %s us |\n", micros(t.median()))
 	w("| p95 | %s us |\n", micros(t.p95()))

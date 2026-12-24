@@ -1,30 +1,39 @@
 #!/usr/bin/env python3
 """Derive station-to-station walking transfers from the OpenStreetMap walk network.
 
-    .venv/bin/python -m pipeline.build_footpaths [--dry-run] [--force]
+    .venv/bin/python -m pipeline.build_footpaths [--max-walk 1300]
 
 Writes `data/derived/footpaths.csv`, which `build_gtfs.py` folds into
-`transfers.txt`. Keeping it as a separate cached artifact matters because this
-step is the only expensive one in the pipeline -- it downloads road network
-from Overpass -- while the GTFS build is seconds. One writer owns
-transfers.txt (build_gtfs); this module only produces its input.
+`transfers.txt`. Keeping it a separate cached artifact matters because the GTFS
+build is seconds and must stay offline, while this reads the exported walking
+network. One writer owns transfers.txt (build_gtfs); this produces its input.
 
-WHY ONLY SOME PAIRS
--------------------
-We want every station pair within 1 km *walking*. Straight-line distance is a
-lower bound on walking distance, so any such pair is also within 1 km
-straight-line. That makes a cheap geometric filter provably lossless: we only
-build walk graphs around pairs within `CANDIDATE_MAX_STRAIGHT_M`, which is a
-handful of clusters rather than all of Mumbai.
+ONE GRAPH, ONE ANSWER
+---------------------
+Footpaths used to be measured on eight small walk graphs downloaded just for
+the station pairs that were close enough to matter, while the Go engine routed
+street walking on the full network from `build_walk_graph.py`. Two graphs meant
+two answers to the same question: a footpath baked into transfers.txt could
+disagree with the engine's own A* about how far apart two stations are. Both
+now read the same exported graph, so a walk is a walk wherever it is measured.
+It also means this step downloads nothing.
+
+WHY ONE DIJKSTRA PER STATION
+----------------------------
+A search from each station with a distance cutoff finds every station within
+that cutoff in one expansion, so 123 searches replace a search per candidate
+pair. The cutoff bounds the work: at 1.3 km a search settles a few hundred
+nodes out of 60,000.
 
 WHY TRANSITIVE CLOSURE
 ----------------------
-RAPTOR relaxes footpaths once per round, and a round is a transfer. If
-A->B and B->C are footpaths but A->C is not, then walking A->B->C would cost a
-whole extra round, and RAPTOR would report it as an extra *transfer* even
-though the traveller never boarded a train. The RAPTOR paper therefore
-requires the footpath set to be transitively closed. The footpath graph here is
-tiny, so we close it exactly and record how many hops each entry came from.
+RAPTOR relaxes footpaths once per round, and a round is a transfer. If A->B
+and B->C are footpaths but A->C is not, walking A->B->C costs a whole extra
+round, and RAPTOR reports it as a transfer the traveller never made. The
+RAPTOR paper therefore requires the footpath set to be transitively closed.
+Note that closure and a distance cap cannot both hold -- 600 m + 600 m exceeds
+any 1 km cap -- so the set is closed exactly and long composed paths are
+flagged rather than dropped. See docs/DATA_SOURCES.md 8.3.
 
 WHY NOT DADAR
 -------------
@@ -32,7 +41,7 @@ Dadar Western and Dadar Central share one coordinate in the source, so a walk
 graph has nothing to compute between them: the path would be 0 m. Changing
 line at a shared-name station is an intra-station transfer time instead, which
 `build_gtfs.py` emits from `pipeline/transfer_times.csv`. See
-docs/DATA_SOURCES.md §4.3.
+docs/DATA_SOURCES.md 4.3.
 """
 from __future__ import annotations
 
@@ -44,42 +53,43 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .clean import walkgraph
 from .clean.names import haversine_m, read_csv_rows
 from .fetch import sources
 from .report import RunReport
 
 log = logging.getLogger("lokal.pipeline.footpaths")
 
-#: Walking speed used to turn metres into seconds. 4.5 km/h is a brisk-but-
-#: realistic urban pace; it is a single constant so it can be tuned in one place.
+#: Walking speed used to turn metres into seconds. Must match
+#: router/internal/walk.WalkSpeedKMPH, or a 400 m station footpath and a 400 m
+#: street walk would take different times inside one journey.
 WALK_SPEED_KMPH = 4.5
 
-#: Geometric pre-filter. Straight-line distance is a lower bound on walking
-#: distance, so this can never exclude a pair that is within
-#: FOOTPATH_MAX_WALK_M on foot. The margin above that limit is slack for
-#: street networks that wander.
-CANDIDATE_MAX_STRAIGHT_M = 1200.0
+#: Keep a directly routed footpath only if the walk is at most this long.
+#:
+#: Mumbai's rail corridors are pedestrian barriers -- crossable only at a
+#: bridge -- so walking distance runs 1.1x to 3.2x the straight line
+#: (docs/DATA_SOURCES.md 8.1). At 1000 m only two interchanges qualified, and
+#: real ones such as Matunga to Matunga Road (367 m apart, 1178 m on foot)
+#: fell outside. 1300 m admits them while still describing a walk somebody
+#: would actually make: about 17 minutes.
+FOOTPATH_MAX_WALK_M = 1300.0
 
-#: Keep a direct footpath only if the walking route is at most this long.
-FOOTPATH_MAX_WALK_M = 1000.0
-
-#: How far beyond the stations a cluster's walk graph extends, so routes can
-#: leave the straight line between two stations and come back.
-GRAPH_BUFFER_M = 1500.0
+#: Geometric pre-filter for the report of what we expect to find. Straight-line
+#: distance is a lower bound on walking distance, so a pair outside this can
+#: never be inside the walking cap.
+CANDIDATE_MAX_STRAIGHT_M = 1300.0
 
 #: If a station is further than this from the nearest walkable node, the walk
-#: network near it is too sparse to trust and we refuse rather than guess.
-SNAP_MAX_M = 300.0
+#: network near it is too sparse to trust and it is skipped rather than guessed.
+SNAP_MAX_M = 400.0
 
-#: A closed footpath longer than this is almost certainly a chain of hops that
-#: nobody would walk; we keep it (closure must be complete) but flag it.
+#: A closed footpath longer than this is a chain of hops nobody would walk; it
+#: is kept, because closure must be complete, but flagged.
 CLOSURE_SANITY_M = 2500.0
 
 DERIVED_DIR = sources.REPO_ROOT / "data" / "derived"
 FOOTPATHS_CSV = DERIVED_DIR / "footpaths.csv"
-WALK_GRAPH_DIR = sources.RAW_DIR / "osm" / "walk"
-
-METRES_PER_DEGREE_LAT = 111_320.0
 
 
 @dataclass(frozen=True)
@@ -95,7 +105,7 @@ class Station:
 
 
 def load_stops(gtfs_dir: Path) -> list[Station]:
-    """Read the stops the Phase 1 build produced."""
+    """Read the stops the GTFS build produced."""
     path = gtfs_dir / "stops.txt"
     if not path.exists():
         raise FileNotFoundError(
@@ -130,56 +140,6 @@ def candidate_pairs(
     return sorted(out, key=lambda t: t[2])
 
 
-def cluster(pairs: list[tuple[Station, Station, float]]) -> list[list[Station]]:
-    """Group stations that are chained together by candidate pairs.
-
-    One walk graph per cluster, rather than one per pair, so overlapping
-    neighbourhoods are downloaded once.
-    """
-    parent: dict[str, str] = {}
-
-    def find(x: str) -> str:
-        parent.setdefault(x, x)
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union(x: str, y: str) -> None:
-        rx, ry = find(x), find(y)
-        if rx != ry:
-            parent[rx] = ry
-
-    by_id: dict[str, Station] = {}
-    for a, b, _ in pairs:
-        by_id[a.stop_id] = a
-        by_id[b.stop_id] = b
-        union(a.stop_id, b.stop_id)
-
-    groups: dict[str, list[Station]] = {}
-    for sid, st in by_id.items():
-        groups.setdefault(find(sid), []).append(st)
-    return [sorted(g, key=lambda s: s.stop_id) for g in groups.values()]
-
-
-def padded_bbox(stations: list[Station], buffer_m: float) -> tuple[float, float, float, float]:
-    """(west, south, east, north) around these stations, padded by buffer_m."""
-    lats = [s.lat for s in stations]
-    lons = [s.lon for s in stations]
-    dlat = buffer_m / METRES_PER_DEGREE_LAT
-    mid_lat = (min(lats) + max(lats)) / 2
-    # A degree of longitude shrinks with latitude, so convert using cos(lat).
-    dlon = buffer_m / (METRES_PER_DEGREE_LAT * max(math.cos(math.radians(mid_lat)), 0.01))
-    return (min(lons) - dlon, min(lats) - dlat, max(lons) + dlon, max(lats) + dlat)
-
-
-def bbox_area_km2(bbox: tuple[float, float, float, float]) -> float:
-    west, south, east, north = bbox
-    h = haversine_m((south, west), (north, west)) / 1000
-    w = haversine_m((south, west), (south, east)) / 1000
-    return h * w
-
-
 def walk_seconds(metres: float) -> int:
     """Metres -> whole seconds at WALK_SPEED_KMPH, rounded up.
 
@@ -197,8 +157,7 @@ def transitive_closure(
     """Close the footpath set under composition (Floyd-Warshall).
 
     Returns {(from, to): (metres, hops)}. `hops` is 1 for a directly routed
-    footpath and higher for one implied by walking via another station --
-    recorded so the feed can show where an entry came from.
+    footpath and higher for one implied by walking via another station.
     """
     nodes = sorted({n for pair in direct for n in pair})
     dist: dict[str, dict[str, float]] = {a: {} for a in nodes}
@@ -233,154 +192,82 @@ def transitive_closure(
     return out
 
 
-def _nearest_graph_nodes(graph, stations: list[Station]) -> dict[str, tuple[int, float]]:
-    """Snap each station to the nearest walkable node. -> {stop_id: (node, metres)}
-
-    WHY hand-rolled: osmnx's own `nearest_nodes` needs scikit-learn to search an
-    unprojected graph, or the graph to be reprojected first. A cluster graph has
-    tens of thousands of nodes and we snap about thirty stations, so a
-    vectorised haversine over the node coordinates is exact, instant, and saves
-    a heavy dependency we would use for nothing else.
-    """
-    import numpy as np
-
-    node_ids = list(graph.nodes)
-    lats = np.fromiter((graph.nodes[n]["y"] for n in node_ids), dtype=float, count=len(node_ids))
-    lons = np.fromiter((graph.nodes[n]["x"] for n in node_ids), dtype=float, count=len(node_ids))
-
-    radius = 6371000.0
-    out: dict[str, tuple[int, float]] = {}
-    for st in stations:
-        phi0 = math.radians(st.lat)
-        phi = np.radians(lats)
-        dphi = phi - phi0
-        dlam = np.radians(lons - st.lon)
-        h = np.sin(dphi / 2) ** 2 + math.cos(phi0) * np.cos(phi) * np.sin(dlam / 2) ** 2
-        dist = 2 * radius * np.arcsin(np.sqrt(h))
-        i = int(np.argmin(dist))
-        out[st.stop_id] = (node_ids[i], float(dist[i]))
-    return out
-
-
 def build(
     gtfs_dir: Path | None = None,
-    force: bool = False,
-    dry_run: bool = False,
     report: RunReport | None = None,
     max_walk_m: float = FOOTPATH_MAX_WALK_M,
+    dry_run: bool = False,
 ) -> RunReport:
-    """Derive footpaths. `max_walk_m` caps how far a transfer may be walked.
-
-    The cap matters more than it looks. Mumbai's rail corridors are pedestrian
-    barriers -- you cross at a bridge -- so walking distance runs 1.1x to 3.2x
-    the straight line. At the 1 km default, real interchanges such as Matunga
-    (Central) to Matunga Road (Western), 367 m apart but 1,178 m on foot, fall
-    outside it. Raising the cap admits them; it also admits longer walks the
-    router may rank above a train. The measured numbers are in
-    docs/DATA_SOURCES.md so the trade-off is made on evidence.
-    """
     report = report or RunReport()
-    # The geometric pre-filter is only lossless while it is at least as wide as
-    # the walking cap, because straight-line distance is a lower bound.
-    candidate_limit = max(CANDIDATE_MAX_STRAIGHT_M, max_walk_m)
     gtfs_dir = gtfs_dir or sources.GTFS_DIR
 
     stations = load_stops(gtfs_dir)
     report.count("footpaths", "stations_considered", len(stations))
 
-    pairs = candidate_pairs(stations, candidate_limit)
+    pairs = candidate_pairs(stations, max(CANDIDATE_MAX_STRAIGHT_M, max_walk_m))
     report.count("footpaths", "candidate_pairs_within_straight_line_limit", len(pairs))
-    clusters = cluster(pairs)
-    report.count("footpaths", "clusters", len(clusters))
-
     log.info(
-        "%d candidate pairs across %d cluster(s)", len(pairs), len(clusters)
+        "%d station pairs are within %.0f m in a straight line, so at most that "
+        "many can be within %.0f m on foot",
+        len(pairs), max(CANDIDATE_MAX_STRAIGHT_M, max_walk_m), max_walk_m,
     )
-    for idx, group in enumerate(sorted(clusters, key=lambda g: -len(g))):
-        bbox = padded_bbox(group, GRAPH_BUFFER_M)
-        log.info(
-            "cluster %d: %d stations, bbox ~%.1f km2 (%s)",
-            idx, len(group), bbox_area_km2(bbox),
-            ", ".join(s.stop_id for s in group[:6]) + ("..." if len(group) > 6 else ""),
-        )
     if dry_run:
-        log.info("dry run: no graphs downloaded, no output written")
+        for a, b, d in pairs:
+            log.info("  %-24s %-24s %6.0f m straight", a.stop_id, b.stop_id, d)
         return report
 
-    # Imported here so the Phase 1 pipeline keeps working without the venv.
-    import networkx as nx
-    import osmnx as ox
+    graph = walkgraph.load(gtfs_dir)
+    report.count("footpaths", "walk_graph_nodes", len(graph))
+    report.count("footpaths", "walk_graph_edges", graph.num_edges)
+    index = walkgraph.NodeIndex(graph)
 
-    ox.settings.cache_folder = str(sources.RAW_DIR / "osm" / "osmnx_cache")
-    ox.settings.use_cache = True
-    WALK_GRAPH_DIR.mkdir(parents=True, exist_ok=True)
+    # Snap every station once.
+    node_of: dict[str, int] = {}
+    snap_of: dict[str, float] = {}
+    for st in stations:
+        hit = index.nearest(st.lat, st.lon, SNAP_MAX_M)
+        if hit is None:
+            report.warn(
+                "footpaths",
+                "station_not_on_walk_network",
+                f"{st.stop_id} has no walkable node within {SNAP_MAX_M:.0f} m; "
+                f"it can have no footpaths",
+            )
+            continue
+        node_of[st.stop_id], snap_of[st.stop_id] = hit
+        report.count("footpaths", "stations_snapped")
 
+    # One bounded Dijkstra per station finds every station within the cap.
+    by_node = {node: stop_id for stop_id, node in node_of.items()}
     direct: dict[tuple[str, str], float] = {}
-
-    for idx, group in enumerate(sorted(clusters, key=lambda g: -len(g))):
-        bbox = padded_bbox(group, GRAPH_BUFFER_M)
-        cache = WALK_GRAPH_DIR / f"cluster_{idx:02d}.graphml"
-        if cache.exists() and not force:
-            log.info("cluster %d: loading cached walk graph %s", idx, cache.name)
-            graph = ox.load_graphml(cache)
-        else:
-            log.info(
-                "cluster %d: downloading walk network, bbox ~%.1f km2",
-                idx, bbox_area_km2(bbox),
-            )
-            graph = ox.graph_from_bbox(
-                bbox=bbox, network_type="walk", simplify=True, truncate_by_edge=True
-            )
-            ox.save_graphml(graph, cache)
-        report.count("footpaths", f"cluster_{idx:02d}_graph_nodes", graph.number_of_nodes())
-
-        # Snap each station to the nearest walkable node.
-        nearest = _nearest_graph_nodes(graph, group)
-        snapped: dict[str, int] = {}
-        for st in group:
-            node, snap_m = nearest[st.stop_id]
-            if snap_m > SNAP_MAX_M:
-                report.error(
-                    "footpaths",
-                    "station_too_far_from_walk_network",
-                    f"{st.stop_id} is {snap_m:.0f} m from the nearest walkable node "
-                    f"(limit {SNAP_MAX_M:.0f} m)",
-                )
+    for st in stations:
+        source = node_of.get(st.stop_id)
+        if source is None:
+            continue
+        # The cutoff allows for the snap at both ends, so a pair is not lost
+        # because each station sits a few metres off the carriageway.
+        reach = walkgraph.dijkstra(graph, source, max_walk_m + 2 * SNAP_MAX_M)
+        for node, metres in reach.items():
+            other = by_node.get(node)
+            if other is None or other == st.stop_id:
                 continue
-            snapped[st.stop_id] = node
-            report.count("footpaths", "stations_snapped")
-
-        # One Dijkstra per station over the cluster's walk graph. A cutoff
-        # keeps it cheap; the margin above the limit is so a pair that is just
-        # over the line still gets a measured distance for the report.
-        by_node = {node: sid for sid, node in snapped.items()}
-        for sid, node in snapped.items():
-            lengths = nx.single_source_dijkstra_path_length(
-                graph, node, cutoff=max_walk_m * 1.6, weight="length"
-            )
-            for other_node, metres in lengths.items():
-                other = by_node.get(other_node)
-                if other is None or other == sid:
-                    continue
-                if metres <= max_walk_m:
-                    key = (sid, other)
-                    if metres < direct.get(key, math.inf):
-                        direct[key] = metres
+            total = metres + snap_of[st.stop_id] + snap_of[other]
+            if total <= max_walk_m:
+                key = (st.stop_id, other)
+                if total < direct.get(key, math.inf):
+                    direct[key] = total
 
     report.count("footpaths", "direct_footpaths_routed", len(direct))
 
     closed = transitive_closure(direct, report)
     report.count("footpaths", "footpaths_after_closure", len(closed))
-    report.count(
-        "footpaths",
-        "footpaths_added_by_closure",
-        len(closed) - len(direct),
-    )
+    report.count("footpaths", "footpaths_added_by_closure", len(closed) - len(direct))
 
     DERIVED_DIR.mkdir(parents=True, exist_ok=True)
     by_id = {s.stop_id: s for s in stations}
     rows = []
     for (a, b), (metres, hops) in sorted(closed.items()):
+        straight = haversine_m(by_id[a].pos, by_id[b].pos)
         rows.append(
             {
                 "from_stop_id": a,
@@ -388,9 +275,17 @@ def build(
                 "walk_metres": round(metres, 1),
                 "walk_seconds": walk_seconds(metres),
                 "hops": hops,
-                "straight_line_metres": round(haversine_m(by_id[a].pos, by_id[b].pos), 1),
+                "straight_line_metres": round(straight, 1),
             }
         )
+        # A walking route can never be shorter than the straight line.
+        if metres < straight - 1.0:
+            report.error(
+                "footpaths",
+                "walk_shorter_than_straight_line",
+                f"{a} -> {b}: walk {metres:.1f} m < straight {straight:.1f} m",
+            )
+
     with open(FOOTPATHS_CSV, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(
             fh,
@@ -400,16 +295,6 @@ def build(
         writer.writeheader()
         writer.writerows(rows)
     log.info("wrote %d footpaths to %s", len(rows), FOOTPATHS_CSV)
-
-    # Sanity gate: a walking route can never be shorter than the straight line.
-    for row in rows:
-        if row["walk_metres"] < row["straight_line_metres"] - 1.0:
-            report.error(
-                "footpaths",
-                "walk_shorter_than_straight_line",
-                f"{row['from_stop_id']} -> {row['to_stop_id']}: "
-                f"walk {row['walk_metres']} m < straight {row['straight_line_metres']} m",
-            )
     return report
 
 
@@ -423,13 +308,12 @@ def load_footpaths(path: Path | None = None) -> list[dict[str, str]]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Derive walking transfers from OSM.")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="show the clusters and graph sizes without downloading")
-    ap.add_argument("--force", action="store_true", help="re-download walk graphs")
     ap.add_argument("--max-walk", type=float, default=FOOTPATH_MAX_WALK_M,
                     metavar="METRES",
-                    help=f"longest walking transfer to keep (default {FOOTPATH_MAX_WALK_M:.0f} m)")
-    ap.add_argument("--gtfs", type=Path, default=None, help="GTFS directory to read stops from")
+                    help=f"longest walking transfer to keep (default {FOOTPATH_MAX_WALK_M:.0f})")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="list candidate pairs without routing them")
+    ap.add_argument("--gtfs", type=Path, default=None)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -437,8 +321,11 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)-7s %(name)s: %(message)s",
     )
-    report = build(args.gtfs, force=args.force, dry_run=args.dry_run,
-                   max_walk_m=args.max_walk)
+    try:
+        report = build(args.gtfs, max_walk_m=args.max_walk, dry_run=args.dry_run)
+    except walkgraph.WalkGraphMissing as exc:
+        log.error("%s", exc)
+        return 2
     print(report.render())
     if not report.ok:
         log.error("footpath build FAILED with %d error(s)", len(report.errors))

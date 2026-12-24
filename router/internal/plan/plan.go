@@ -29,7 +29,13 @@ import (
 // Defaults for Options.
 const (
 	DefaultMaxAccessStations = 4
-	DefaultMaxAccessMetres   = 1500.0
+	// DefaultMaxAccessMetres is a WALKING distance, and Mumbai's walking
+	// distances run 1.1x to 3.2x the straight line because rail corridors are
+	// only crossable at bridges (docs/DATA_SOURCES.md 8.1). At 1500 m this cap
+	// rejected an address 1150 m from Dadar, because the walk round the
+	// Western line is 1582 m. 2000 m keeps the cap honest about what a
+	// reasonable walk to a station is while allowing for the detour.
+	DefaultMaxAccessMetres = 2000.0
 	// DefaultMaxDirectWalkMetres bounds the "just walk the whole way" option.
 	// Beyond about half an hour on foot, offering it is noise.
 	DefaultMaxDirectWalkMetres = 2500.0

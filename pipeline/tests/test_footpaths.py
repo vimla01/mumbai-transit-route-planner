@@ -16,11 +16,8 @@ from pipeline.build_footpaths import (
     FOOTPATHS_CSV,
     FOOTPATH_MAX_WALK_M,
     Station,
-    bbox_area_km2,
     candidate_pairs,
-    cluster,
     load_footpaths,
-    padded_bbox,
     transitive_closure,
     walk_seconds,
 )
@@ -85,47 +82,6 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(candidate_pairs([a, a]), [(a, a, 0.0)][:0] or [(a, a, 0.0)])
 
 
-class ClusterTest(unittest.TestCase):
-    def test_chained_stations_land_in_one_cluster(self):
-        a, b, c = st("A", 19.0, 72.8), st("B", 19.003, 72.8), st("C", 19.006, 72.8)
-        pairs = [(a, b, 334.0), (b, c, 334.0)]
-        groups = cluster(pairs)
-        self.assertEqual(len(groups), 1)
-        self.assertEqual([s.stop_id for s in groups[0]], ["A", "B", "C"])
-
-    def test_separate_neighbourhoods_stay_separate(self):
-        a, b = st("A", 19.0, 72.8), st("B", 19.003, 72.8)
-        c, d = st("C", 19.5, 72.9), st("D", 19.503, 72.9)
-        groups = cluster([(a, b, 334.0), (c, d, 334.0)])
-        self.assertEqual(len(groups), 2)
-        self.assertEqual(sorted(len(g) for g in groups), [2, 2])
-
-    def test_stations_with_no_near_neighbour_are_not_clustered(self):
-        # No candidate pair means no walk graph to download for them.
-        self.assertEqual(cluster([]), [])
-
-
-class BboxTest(unittest.TestCase):
-    def test_bbox_contains_every_station_with_room_to_spare(self):
-        stations = [st("A", 19.000, 72.800), st("B", 19.010, 72.820)]
-        west, south, east, north = padded_bbox(stations, 1500.0)
-        for s in stations:
-            self.assertTrue(west < s.lon < east)
-            self.assertTrue(south < s.lat < north)
-        # The padding is real: at least ~1 km beyond the extremes.
-        self.assertGreater(haversine_m((19.000, 72.800), (south, 72.800)), 1000)
-
-    def test_longitude_padding_accounts_for_latitude(self):
-        # A degree of longitude is shorter away from the equator; padding by a
-        # fixed degree amount would under-pad in metres.
-        west, _, east, _ = padded_bbox([st("A", 19.0, 72.8)], 1500.0)
-        width_m = haversine_m((19.0, west), (19.0, east))
-        self.assertAlmostEqual(width_m, 3000, delta=150)
-
-    def test_area_is_positive_and_sane(self):
-        area = bbox_area_km2(padded_bbox([st("A", 19.0, 72.8)], 1500.0))
-        self.assertGreater(area, 1.0)
-        self.assertLess(area, 100.0)
 
 
 class ClosureTest(unittest.TestCase):
@@ -207,20 +163,32 @@ class RealFootpathTest(unittest.TestCase):
 
     def test_known_cross_line_interchanges_are_present(self):
         # Real walking interchanges that fall inside the default 1 km cap.
-        for a, b in (("PAREL", "PRABHADEVI"), ("CURREY_ROAD", "LOWER_PAREL")):
+        for a, b in (
+            ("PAREL", "PRABHADEVI"),
+            ("CURREY_ROAD", "LOWER_PAREL"),
+            ("MATUNGA", "MATUNGA_ROAD"),
+            ("CHARNI_ROAD", "MARINE_LINES"),
+            ("GTB_NAGAR", "SION"),
+            ("GRANT_ROAD", "MUMBAI_CENTRAL"),
+        ):
             with self.subTest(pair=(a, b)):
                 self.assertIn((a, b), self.by_pair)
 
-    def test_matunga_interchange_is_excluded_by_the_walk_cap(self):
-        """Records a measured surprise, so it cannot be mistaken for a bug.
+    def test_matunga_interchange_is_included_at_the_raised_cap(self):
+        """The pair that motivated raising the cap from 1000 m to 1300 m.
 
         Matunga (Central) and Matunga Road (Western) are 367 m apart but
-        1,178 m on foot -- a 3.2x detour, because the rail corridor between
-        them is only crossable at a bridge. Real commuters make this change,
-        yet it sits outside a 1 km walking cap. If a future run starts
-        including it, the cap was raised and this test should be revisited.
+        1,219 m on foot -- a 3.3x detour, because the rail corridor between
+        them is crossable only at a bridge. Commuters make this change daily,
+        and a 1 km cap excluded it. An earlier version of this test asserted
+        the exclusion and said it should be revisited if the cap rose; it has.
         """
-        self.assertNotIn(("MATUNGA", "MATUNGA_ROAD"), self.by_pair)
+        row = self.by_pair.get(("MATUNGA", "MATUNGA_ROAD"))
+        self.assertIsNotNone(row, "Matunga <-> Matunga Road should be a footpath at 1300 m")
+        walk = float(row["walk_metres"])
+        straight = float(row["straight_line_metres"])
+        self.assertGreater(walk / straight, 2.0, "the detour is the whole point of this case")
+        self.assertLessEqual(walk, FOOTPATH_MAX_WALK_M)
 
     def test_every_footpath_is_within_the_configured_cap(self):
         for row in self.rows:
@@ -231,6 +199,15 @@ class RealFootpathTest(unittest.TestCase):
     def test_no_footpath_joins_a_station_to_itself(self):
         for a, b in self.by_pair:
             self.assertNotEqual(a, b)
+
+    def test_closure_produces_multi_hop_entries(self):
+        """With a 1300 m cap the footpath graph is connected enough for
+        composition to matter, so closure is doing real work rather than
+        sitting idle as it did at 1000 m."""
+        multi = [r for r in self.rows if int(r["hops"]) > 1]
+        self.assertGreater(len(multi), 0, "no composed footpaths; closure is inert")
+        for r in multi:
+            self.assertGreater(float(r["walk_metres"]), 0.0)
 
     def test_walk_times_are_positive(self):
         for row in self.rows:
