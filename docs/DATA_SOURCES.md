@@ -543,3 +543,163 @@ Three real defects, none of which our own checks could have seen:
 - **`transfer_distance_above_2_km`** — footpaths produced by transitive closure,
   not walks we recommend. RAPTOR needs a closed footpath set or a two-leg walk
   is charged as a transfer nobody made (§8.3).
+
+---
+
+## 10. Phase 8 — Mumbai Metro: investigation report
+
+Investigated 2026-12-27, before any pipeline code, per the project's data
+rule. **No new download and no new licence**: both sources are already in
+hand.
+
+### 10.1 Timetables — already inside `mumbaidb.zip`
+
+The archive holds 20 `local/<LINE>/` directories, not the 5 suburban ones
+Phase 1 reads. Its own `config.json` declares twelve as "local" lines; three
+of those are Mumbai Metro:
+
+| code | line | stations | trains | stop records |
+|---|---|---|---|---|
+| `MM1WD` | Metro Line 1, Versova–Ghatkopar | 12 | 278 | 3,336 |
+| `MM3WD` | Metro Line 3 (Aqua), Cuffe Parade–Aarey JVLR | 27 | 230 | 6,210 |
+| `MMAD` | Metro Lines 7 & 2A, Gundavali–Andheri (W) | 30 | 305 | 8,469 |
+
+The existing binary decoder (`pipeline/mumbaidb.py`) reads all three without
+modification — the per-line format is identical to the suburban one. Station
+lists were checked against the real networks and are correct, including
+`MMAD` being the **through-running 7 + 2A service** that changes line at
+Dahisar (East): 13 + 17 = 30 stations, and Dahisar (East) sits at position 14.
+
+Adding all three takes the feed from 123 stops / 3,141 trips / 53,095
+stop_times to roughly **192 stops / 4,103 trips / 72,749 stop_times**.
+
+### 10.2 Deliberately out of scope
+
+- **Monorail** (`MONO1`, `MONO1WE`, 17 stations). The archive itself does not
+  class it as a local line — it is filed under `facilites` as a separate
+  mode.
+- **Navi Mumbai Metro 1** (`NMM1`, `NMM1_2`, 11 stations). A different city's
+  system; it touches this network only at Belapur.
+- **`DPR`** (Roha–Diva), **`DVP`** (Dahanu Road–Roha), **`NM`**
+  (Neral–Matheran), **`P`** (Pune–Lonavla). Outside Mumbai suburban.
+
+Out by decision, not oversight. Each is still readable by the same decoder if
+scope changes.
+
+### 10.3 No Saturday or Sunday metro service — and why
+
+Every metro line ships weekend variants: `MM3WE` (202 trains vs 230),
+`NMM1_2`, `MONO1WE`, and `MMAD2`/`MMAD3` (244 and 217 against `MMAD`'s 305).
+None is built. Two independent reasons:
+
+1. **Consistency with §4.2.** Phase 1 emits no Sunday service because the
+   suburban source's only day information is free text. Adding metro-only
+   weekend service would make a Sunday query return metro journeys and no
+   trains — which reads as *"the trains are not running"*. That is false, and
+   worse than an empty result.
+2. **The day mapping is unknown.** `MMAD`, `MMAD2` and `MMAD3` carry no day
+   labels anywhere in the archive. Weekday/Saturday/Sunday is *consistent*
+   with 305/244/217 trains, but consistent is not evidence, and assigning them
+   by train count would be fabrication.
+
+One finding worth recording: **`MM1WD` and `MM1WE` are byte-identical** —
+3,336 stop records, the same times. Line 1 runs one timetable all week, so the
+"WE" directory is a redundant copy, not a weekend service. Anyone assuming
+`WE` always means a different timetable would have been wrong here.
+
+### 10.4 Station coordinates — OSM already has them
+
+Geometry comes from OpenStreetMap (ODbL), as for suburban rail (§2.2), so the
+feed's coordinates stay openly licensed. The **existing cached
+`data/raw/osm/stations.json` already contains the metro network**: 103 of 284
+features are tagged `station=subway`, plus 17 monorail. The Overpass query was
+written broadly enough in Phase 1 ("a tighter box silently loses stations")
+that it caught them without being changed.
+
+### 10.5 The safety net that does NOT carry over
+
+Suburban matching is checked against Mobond's own
+`local/all_stations_lat_lon.csv`: an OSM match more than 400 m from the
+source's coordinate is refused (§2.1). **That table covers almost no metro
+stations** — 2 of 12 on Line 1, **0 of 27** on Line 3, **0 of 30** on Lines
+7/2A. For metro there is nothing to check a match against.
+
+Two structural checks replace it, both in `pipeline/metro_report.py`:
+
+1. **Candidates are restricted to `station=subway` features.** This is
+   stronger than a distance threshold, because it *cannot* match a suburban
+   station at all. It is what keeps the Line 3 Churchgate (18.93149) apart
+   from the Western line Churchgate (18.93548) **443 m away** — OSM has both,
+   as separate nodes, and merging them would corrupt every journey through
+   either. The same holds at Grant Road, Dadar, Mahalaxmi and Santacruz.
+2. **Consecutive stations must be a plausible distance apart.** Measured
+   across all matched pairs: min 638 m, median ~1,150 m, max 1,891 m — correct
+   metro spacing. A match that puts two neighbours on top of each other, or
+   5 km apart, is wrong whatever its name says.
+
+`normalise_metro()` additionally strips Mobond's `METRO` disambiguator
+(`DADAR METRO` → `DADAR`). It is **scoped to the subway pool only**: applying
+it globally would collapse `DADAR METRO` into the suburban `DADAR`, which is
+precisely the silent auto-merge this project forbids. A test asserts the
+global normaliser still tells them apart.
+
+### 10.6 What needs human review — 15 names
+
+`make metro-report` resolves 54 of 69 station slots and prints the rest. It
+applies nothing.
+
+**Ambiguous (3)** — one name, several subway nodes:
+
+| name | nodes | note |
+|---|---|---|
+| `MAROL NAKA` (Lines 1 and 3) | 2, 98 m apart | genuinely two stations — the Line 1 and Line 3 halves of the interchange |
+| `EKSAR` (MMAD) | 2, 7 m apart | looks like a true OSM duplicate |
+
+**Unmatched (12)** — all twelve have the correct OSM node in the top 3
+suggestions, 10 of them ranked first:
+
+| timetable name | top suggestion | rank |
+|---|---|---|
+| `ANDHERI` (L1) | Andheri L1 | 1 |
+| `GHATKOPAR` (L1) | Ghatkopar L1 | 1 |
+| `WESTERN EXP HIGHWAY` | Western Express Highway | 1 |
+| `CHAKALA(JB NAGAR)` | Chakala - J.B. Nagar | 1 |
+| `JSS METRO` | Jagannath Shankar Sheth Metro | 1 |
+| `SIDDHIVINAYAK` | Siddhivinayak Temple | 1 |
+| `BKC` | Bandra Kurla Complex | 1 |
+| `DAHISAR (EAST)` | Dahisar (East) [Line 7] | 1 |
+| `MANDAPESHWAR` | Mandapeshwar - I.C. Colony | 1 |
+| `CSMT METRO` | Chhatrapati Shivaji Maharaj Terminus | 2 |
+| `CSMI AIRPORT - T1 (DOMESTIC)` | …International Airport - T1 | 2 |
+| `CSMI AIRPORT - T2 (INTERNATIONAL)` | …International Airport - T2 | 2 |
+
+The three that do not rank first all fail the same way: string similarity
+cannot expand an abbreviation, so `CSMT` scores poorly against *Chhatrapati
+Shivaji Maharaj Terminus*. Ranking is a convenience for the reviewer and not
+a correctness mechanism, so this is recorded rather than tuned — fitting the
+scorer to twelve known answers would make it look better without making it
+more trustworthy.
+
+Suggestions are ranked on **name similarity and distance together**. Distance
+alone is not enough: the expected position is interpolated from resolved
+neighbours, and where half a line is unresolved several names collapse onto
+the same point — on Line 1 that ranked *Jagruti Nagar* 0 m from `GHATKOPAR`.
+Name similarity is the independent signal that surfaces `Ghatkopar L1`.
+
+`DAHISAR (EAST)` deserves a note: OSM has **three** nodes there, tagged
+`[Line 7]`, `[Line 2]` and `[Line 9]`, within 120 m of each other. `MMAD` is
+the Line 7 + 2A through service, so `[Line 7]` is the right one, but that is a
+judgement to record in `aliases.csv`, not something to infer.
+
+### 10.7 Not yet done
+
+Nothing is written to `aliases.csv`; that is a human edit, and the GTFS build
+is not wired up until it happens. Also outstanding once it is:
+
+- **Interchange footpaths.** `ANDHERI` and `GHATKOPAR` are the only exact name
+  collisions with the suburban network, and they are real interchanges —
+  separate stations needing walking transfers, never a merge. Phase 2 derives
+  those from the walk graph, which may need re-export to cover the Line 3
+  corridor south of Mahim.
+- **Route colours and `route_type`.** Metro is GTFS `route_type=1` (subway),
+  not `2` (rail).

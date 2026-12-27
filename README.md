@@ -27,6 +27,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | — | Independent GTFS validation | **done** |
 | — | Load testing (k6) | **done** |
 | — | Docker image + GitHub Actions CI | **done** |
+| 8 | Mumbai Metro (lines 1, 3, 7+2A) | **investigated** — 15 names await review |
 
 ## What Phase 1 produces
 
@@ -292,6 +293,7 @@ make k6         # download the pinned k6 load-test tool
 make load       # load test the API at 200 req/s (fails on a threshold breach)
 make load-ramp  # climb the offered rate until something gives
 make profile    # capture pprof profiles while under load
+make metro-report # match metro stations to OSM; prints what needs review
 make ci         # everything CI runs, locally, with no data needed
 make docker-run # build the image and serve with data/gtfs mounted read-only
 ```
