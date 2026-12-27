@@ -15,6 +15,11 @@ func realGraph(tb testing.TB) *Graph {
 	}
 	g, err := Load(dir)
 	if err != nil {
+		// Mirrors feedtest.skipOrFail, which this package cannot import
+		// without a cycle: feedtest depends on walk.
+		if os.Getenv("LOKAL_REQUIRE_REAL_FEED") != "" {
+			tb.Fatalf("LOKAL_REQUIRE_REAL_FEED is set but there is no exported walk graph: %v", err)
+		}
 		tb.Skipf("no exported walk graph: %v", err)
 	}
 	return g

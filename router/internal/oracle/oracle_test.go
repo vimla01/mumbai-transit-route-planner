@@ -72,8 +72,37 @@ func randomQueries(f *gtfs.Feed, n int, seed int64, days []gtfs.Day) []query {
 // TestRaptorMatchesTimeDependentDijkstra is the Phase 3 correctness oracle.
 func TestRaptorMatchesTimeDependentDijkstra(t *testing.T) {
 	f := feedtest.LoadRealFeed(t)
-	queries := randomQueries(f, 1000, oracleSeed, []gtfs.Day{gtfs.Monday, gtfs.Saturday})
+	runOracle(t, f, "the real feed", randomQueries(f, 1000, oracleSeed,
+		[]gtfs.Day{gtfs.Monday, gtfs.Saturday}))
+}
 
+// TestRaptorMatchesTimeDependentDijkstraOnGeneratedNetwork is the same oracle
+// over a network built in code rather than loaded from data/.
+//
+// WHY BOTH
+// The real feed is the better test: it has the quirks that generated data
+// cannot invent, and it is the thing the engine actually serves. But it is
+// gitignored, so it is exactly the test CI cannot run -- and before this
+// existed, a clean checkout ran `go test ./...`, skipped the oracle, and
+// printed ok. This one always runs. It is weaker evidence and does not
+// replace the test above; it is there so that "CI is green" means something
+// about correctness rather than only about compilation.
+func TestRaptorMatchesTimeDependentDijkstraOnGeneratedNetwork(t *testing.T) {
+	// Only weekdays: the generated calendar has one weekday-only service, so
+	// Saturday queries would all be unreachable and prove nothing.
+	f := feedtest.LoadSynthetic(t, feedtest.SyntheticOptions{Seed: oracleSeed})
+	t.Logf("generated network: %d stops, %d trips, %d routes",
+		f.NumStops(), len(f.Trips), len(f.Routes))
+	runOracle(t, f, "the generated network",
+		randomQueries(f, 1000, oracleSeed, []gtfs.Day{gtfs.Monday}))
+}
+
+// runOracle searches every query both ways and fails on any disagreement.
+//
+// Shared by the real and generated runs so that neither can drift into being
+// a laxer check than the other.
+func runOracle(t *testing.T, f *gtfs.Feed, label string, queries []query) {
+	t.Helper()
 	rs := raptor.NewSearcher(f)
 	ds := tddijkstra.NewSearcher(f)
 
@@ -114,14 +143,15 @@ func TestRaptorMatchesTimeDependentDijkstra(t *testing.T) {
 		}
 	}
 	if mismatches > 0 {
-		t.Fatalf("%d of %d queries disagreed", mismatches, len(queries))
+		t.Fatalf("%s: %d of %d queries disagreed", label, mismatches, len(queries))
 	}
-	t.Logf("1000 queries agreed: %d reachable, %d unreachable", reachable, unreachable)
+	t.Logf("%s: %d queries agreed: %d reachable, %d unreachable",
+		label, len(queries), reachable, unreachable)
 
 	// A test where nothing is reachable would pass while proving nothing.
 	if reachable < len(queries)/2 {
-		t.Fatalf("only %d of %d queries found a journey; the oracle is not "+
-			"exercising the search", reachable, len(queries))
+		t.Fatalf("%s: only %d of %d queries found a journey; the oracle is "+
+			"not exercising the search", label, reachable, len(queries))
 	}
 }
 

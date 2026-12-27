@@ -182,7 +182,33 @@ func MustTime(t *testing.T, clock string) gtfs.Seconds {
 	return s
 }
 
-// RealFeedDir locates the feed the pipeline builds, skipping if it is absent.
+// RequireRealEnv names the environment variable that turns "no feed, so
+// skip" into "no feed, so fail".
+//
+// WHY THIS EXISTS
+// data/ is gitignored, so on a clean checkout fifteen tests skip -- including
+// the RAPTOR/TD-Dijkstra oracle, which is the project's central correctness
+// claim. `go test ./...` still prints ok for every package. A green run that
+// quietly proved much less than the same command proves locally is worse than
+// a red one, because nobody goes looking.
+//
+// Setting LOKAL_REQUIRE_REAL_FEED=1 makes the absence of the feed a failure.
+// The CI job that builds the feed sets it; the job that cannot build it does
+// not, and reports instead how many tests it skipped. Either way the gap is
+// visible rather than inferred from a suspiciously short run time.
+const RequireRealEnv = "LOKAL_REQUIRE_REAL_FEED"
+
+// skipOrFail reports a missing real-data fixture, honouring RequireRealEnv.
+func skipOrFail(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv(RequireRealEnv) != "" {
+		t.Fatalf("%s is set but "+format, append([]any{RequireRealEnv}, args...)...)
+	}
+	t.Skipf(format, args...)
+}
+
+// RealFeedDir locates the feed the pipeline builds, skipping if it is absent
+// unless RequireRealEnv is set.
 func RealFeedDir(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.Abs(filepath.Join("..", "..", "..", "data", "gtfs"))
@@ -190,7 +216,7 @@ func RealFeedDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "stops.txt")); err != nil {
-		t.Skipf("no feed at %s; run `make gtfs` in the repo root", dir)
+		skipOrFail(t, "no feed at %s; run `make gtfs` in the repo root", dir)
 	}
 	return dir
 }
@@ -308,7 +334,7 @@ func LoadRealWalkGraph(t *testing.T) *walk.Graph {
 	t.Helper()
 	dir := RealFeedDir(t)
 	if _, err := os.Stat(filepath.Join(dir, "walk_nodes.txt")); err != nil {
-		t.Skipf("no walk graph in %s; run `make walkgraph`", dir)
+		skipOrFail(t, "no walk graph in %s; run `make walkgraph`", dir)
 	}
 	g, err := walk.Load(dir)
 	if err != nil {
