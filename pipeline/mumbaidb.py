@@ -86,6 +86,39 @@ SUBURBAN_LINES: dict[str, str] = {
     "U": "Nerul-Uran",
 }
 
+#: Mumbai Metro lines, mapped to a human name.
+#:
+#: WHY THESE THREE AND NOT EVERY METRO-SHAPED DIRECTORY
+#: The archive's own `config.json` lists twelve "local" lines, and these are
+#: the metro ones among them: MM1WD, MM3WD and MMAD. Monorail (MONO1) is not
+#: in that list at all -- the app files it under `facilites` as a separate
+#: mode -- and Navi Mumbai Metro (NMM1) is a different city's system that
+#: touches this network only at Belapur. Both are out of scope by decision,
+#: not by oversight.
+#:
+#: WHY THE "WD" CODES AND NOT THE "WE" ONES
+#: Each metro line ships a weekday directory and one or more weekend
+#: variants. Phase 1 emits no Saturday or Sunday service, because the
+#: suburban source's only day information is free text and a fabricated
+#: weekend timetable is worse than none. Adding metro-only weekend service
+#: would make a Sunday query return metro journeys and no trains, which reads
+#: as "the trains are not running" -- false, and worse than an empty result.
+#:
+#: There is a second reason not to guess: MMAD has three variants with 305,
+#: 244 and 217 trains, and nothing in the archive says which days each one
+#: covers. Assigning them by train count would be fabrication.
+#:
+#: Note MM1WD and MM1WE are byte-identical (3,336 identical stop records), so
+#: Line 1 has one timetable all week regardless.
+METRO_LINES: dict[str, str] = {
+    "MM1WD": "Metro Line 1",
+    "MM3WD": "Metro Line 3 (Aqua)",
+    # Lines 7 and 2A are published as one through-running service that changes
+    # line at Dahisar (East); the archive stores them as a single 30-station
+    # directory and this pipeline keeps them that way.
+    "MMAD": "Metro Lines 7 & 2A",
+}
+
 #: Record size in the per-station files.
 RECORD_SIZE = 4
 

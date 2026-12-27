@@ -62,6 +62,43 @@ def normalise(name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+#: Mobond suffixes "METRO" to a metro station that shares its name with a
+#: suburban one -- CHURCHGATE METRO, DADAR METRO, CSMT METRO. It is a
+#: disambiguator, not part of the name, and OSM does not use it.
+_METRO_SUFFIX = re.compile(r"\bMETRO\b")
+
+
+def normalise_metro(name: str) -> str:
+    """`normalise`, plus dropping Mobond's METRO disambiguator.
+
+    WHY THIS IS NOT PART OF `normalise`
+    Stripping METRO globally would make "DADAR METRO" and the suburban "DADAR"
+    the same key, which is precisely the silent auto-merge this project
+    forbids: they are different stations 700 m apart. It is safe only when the
+    candidate pool has already been narrowed to subway stations, where no
+    suburban station can be matched by accident.
+
+    >>> normalise_metro("CHURCHGATE METRO")
+    'CHURCHGATE'
+    >>> normalise_metro("DADAR METRO") == normalise("DADAR")
+    True
+    """
+    return re.sub(r"\s+", " ", _METRO_SUFFIX.sub(" ", normalise(name))).strip()
+
+
+def subway_stations(osm: list["OsmStation"]) -> list["OsmStation"]:
+    """The OSM features tagged as metro stations.
+
+    This is the structural substitute for the coordinate sanity check that
+    suburban matching gets from the source's own lat/lon table: Mobond's
+    `all_stations_lat_lon.csv` carries almost no metro stations, so there is
+    nothing to check a match against. Restricting candidates by OSM tag is a
+    stronger filter than a distance threshold anyway -- it cannot match a
+    suburban station at all.
+    """
+    return [o for o in osm if o.station == "subway"]
+
+
 def haversine_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     """Great-circle distance in metres between (lat, lon) pairs."""
     radius = 6371000.0
@@ -144,6 +181,11 @@ class OsmStation:
     lat: float
     lon: float
     railway: str
+    #: OSM's `station` tag: "subway", "monorail", "light_rail", or "" for
+    #: heavy rail. Metro matching filters on this, which is what keeps the
+    #: underground Churchgate (Line 3) apart from the suburban Churchgate
+    #: 443 m away. Defaulted so existing callers are unaffected.
+    station: str = ""
 
     @property
     def pos(self) -> tuple[float, float]:
@@ -174,7 +216,10 @@ def load_osm_stations(path: Path) -> list[OsmStation]:
             lat, lon = centre.get("lat"), centre.get("lon")
         if lat is None or lon is None:
             continue
-        out.append(OsmStation(name=name, lat=float(lat), lon=float(lon), railway=railway))
+        out.append(OsmStation(
+            name=name, lat=float(lat), lon=float(lon), railway=railway,
+            station=tags.get("station", "") or "",
+        ))
     log.info("loaded %d usable OSM station features from %s", len(out), path)
     return out
 

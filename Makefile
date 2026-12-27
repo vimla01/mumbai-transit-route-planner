@@ -130,6 +130,10 @@ validate: venv ## Validate the feed with MobilityData's GTFS validator (needs Ja
 validate-strict: venv ## Validate, treating warnings as failures too
 	$(VPY) -m pipeline.validate_feed --strict
 
+.PHONY: metro-report
+metro-report: ## Match Mumbai Metro stations to OSM and print what needs review
+	$(PYTHON) -m pipeline.metro_report
+
 .PHONY: suggest-aliases
 suggest-aliases: ## Build, printing alias candidates for any unmatched station
 	$(PYTHON) -m pipeline.build_gtfs --suggest-aliases
