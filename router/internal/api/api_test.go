@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -336,4 +337,83 @@ func TestConcurrentRequests(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// metroServer serves a two-stop metro line, so the DTO can be checked without
+// the real Mumbai feed (which CI does not have).
+func metroServer(t *testing.T) http.Handler {
+	t.Helper()
+	b := feedtest.New()
+	b.Stop("SOUTH", 19.000, 72.800)
+	b.Stop("NORTH", 19.036, 72.800)
+	b.MetroTrip("M3", "WD", "M1", feedtest.At("SOUTH", "09:00"), feedtest.At("NORTH", "09:20"))
+	b.WalkLattice(19.000, 72.800, 19.036, 72.818, 5, 3)
+	f, g := b.LoadWithWalk(t)
+	p, err := plan.NewPlanner(f, g)
+	if err != nil {
+		t.Fatalf("NewPlanner: %v", err)
+	}
+	return api.NewServer(p, slog.New(slog.DiscardHandler), api.Options{}).Handler()
+}
+
+// A metro leg must say it is metro, and must NOT claim a service class.
+// "slow" and "fast" are a suburban distinction; the pipeline's default would
+// otherwise leak out as an assertion the source never makes.
+func TestMetroLegCarriesItsModeAndNoServiceClass(t *testing.T) {
+	rec := get(t, metroServer(t), "/route?from=SOUTH&to=NORTH&depart=09:00&day=weekday")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Journeys []struct {
+			Legs []struct {
+				Kind    string `json:"kind"`
+				Mode    string `json:"mode"`
+				Class   string `json:"service_class"`
+				TrainNo string `json:"train_number"`
+			} `json:"legs"`
+		} `json:"journeys"`
+	}
+	decode(t, rec, &body)
+	if len(body.Journeys) == 0 {
+		t.Fatalf("no journeys: %s", rec.Body.String())
+	}
+	rides := 0
+	for _, leg := range body.Journeys[0].Legs {
+		if leg.Kind != "ride" {
+			continue
+		}
+		rides++
+		if leg.Mode != "metro" {
+			t.Errorf("mode = %q, want %q", leg.Mode, "metro")
+		}
+		if leg.Class != "" {
+			t.Errorf("service_class = %q, want it omitted for a metro leg", leg.Class)
+		}
+		if leg.TrainNo != "" {
+			t.Errorf("train_number = %q, want it empty for a metro leg", leg.TrainNo)
+		}
+	}
+	if rides != 1 {
+		t.Fatalf("ride legs = %d, want 1", rides)
+	}
+	// The raw JSON must not contain the key at all, not merely an empty value.
+	if strings.Contains(rec.Body.String(), "service_class") {
+		t.Errorf("service_class present in metro response: %s", rec.Body.String())
+	}
+}
+
+func TestMaxTransferWalkIsValidated(t *testing.T) {
+	h := testServer(t, api.Options{})
+	for _, bad := range []string{"-1", "abc", "99999"} {
+		rec := get(t, h, "/route?from=SOUTH&to=NORTH&depart=09:00&day=weekday&max_transfer_walk="+bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("max_transfer_walk=%s gave status %d, want 400", bad, rec.Code)
+		}
+	}
+	// 0 is valid and means "no budget".
+	rec := get(t, h, "/route?from=SOUTH&to=NORTH&depart=09:00&day=weekday&max_transfer_walk=0")
+	if rec.Code != http.StatusOK {
+		t.Errorf("max_transfer_walk=0 gave status %d, want 200", rec.Code)
+	}
 }

@@ -39,6 +39,15 @@ const (
 	// DefaultMaxDirectWalkMetres bounds the "just walk the whole way" option.
 	// Beyond about half an hour on foot, offering it is noise.
 	DefaultMaxDirectWalkMetres = 2500.0
+	// DefaultMaxTransferWalkSeconds is the walking budget: the longest single
+	// walking transfer a journey may contain before it stops being advice and
+	// starts being an insult. 1600 s is 2 km at walk.WalkSpeedKMPH.
+	//
+	// WHY THIS IS A FILTER ON RESULTS AND NOT A CAP ON THE FOOTPATH SET:
+	// RAPTOR requires the footpath set to be transitively closed, and the
+	// requirement is load-bearing, not decorative. Bounding the set was tried
+	// and measurably broke the search -- see the comment on dropLongWalks.
+	DefaultMaxTransferWalkSeconds gtfs.Seconds = 1600
 	// snapMaxMetres is how far a point may be from the walking network before
 	// we refuse to guess. Beyond this the address is somewhere the graph does
 	// not cover, and a snap would silently relocate the journey.
@@ -86,6 +95,10 @@ type Options struct {
 	MaxDirectWalkMetres float64
 	// MaxRounds limits trips per journey; zero means RAPTOR's default.
 	MaxRounds int
+	// MaxTransferWalkSeconds is the walking budget for a single walking
+	// transfer between two stops. Zero means the default; negative disables
+	// the budget and returns every journey the search found.
+	MaxTransferWalkSeconds gtfs.Seconds
 }
 
 func (o Options) withDefaults() Options {
@@ -97,6 +110,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxDirectWalkMetres == 0 {
 		o.MaxDirectWalkMetres = DefaultMaxDirectWalkMetres
+	}
+	if o.MaxTransferWalkSeconds == 0 {
+		o.MaxTransferWalkSeconds = DefaultMaxTransferWalkSeconds
 	}
 	return o
 }
@@ -141,6 +157,10 @@ type Stats struct {
 	AccessSearches   int
 	WalkNodesSettled int
 	Raptor           raptor.Stats
+	// WalkBudgetRelaxed is set when every journey found exceeded the walking
+	// budget, so the budget was ignored rather than return nothing for a
+	// destination that is genuinely reachable.
+	WalkBudgetRelaxed bool
 }
 
 // Planner holds the loaded network.
@@ -382,7 +402,67 @@ func (p *Planner) Plan(ctx context.Context, from, to Endpoint, departure gtfs.Se
 	// Drop anything another option beats on both time and changes, then order
 	// soonest-arriving last so the list reads fewest-changes to fastest.
 	out = pareto(out)
+	out, stats.WalkBudgetRelaxed = dropLongWalks(out, opt.MaxTransferWalkSeconds)
 	return out, stats, nil
+}
+
+// dropLongWalks removes journeys containing a walking transfer longer than the
+// budget. Journeys, not footpaths.
+//
+// WHY NOT BOUND THE FOOTPATH SET INSTEAD
+// That was the obvious fix and it is wrong. RAPTOR needs the footpath set
+// transitively closed, and bounding the set breaks closure for exactly the
+// pairs the bound removes. The damage is not theoretical: with the set
+// bounded at 2 km, the oracle found RAPTOR missing journeys that were well
+// inside the budget. NERUL -> METRO_VIDHAN_BHAVAN on a Saturday is the case
+// that showed it. RAPTOR reaches Churchgate at 05:40 ON FOOT from CSMT, and a
+// stop reached on foot cannot be walked from again, so its label shadows the
+// 05:46 TRAIN arrival that could have walked the last 1,585 m. It returned
+// 06:48 where a 06:07 journey existed. Closure is what normally makes that
+// impossible, because the composed CSMT -> Vidhan Bhavan footpath is present
+// as a single hop.
+//
+// So the search keeps every footpath and stays correct, and the budget is
+// applied to what we offer. The cost is only that over-budget journeys are
+// computed before being discarded.
+//
+// The budget is deliberately per LEG rather than per journey: three separate
+// 1 km transfers are three ordinary walks, while one 5 km transfer is the
+// thing nobody will do.
+//
+// WHY IT GIVES UP WHEN NOTHING SURVIVES
+// Measured over 387 reachable station pairs, a 2 km budget left 5 of them
+// with no journey at all -- places like Vidhan Bhavan late in the evening,
+// where the metro has stopped and the only way out really is a 2.8 km walk.
+// Suppressing bad advice is worth doing; turning a reachable destination into
+// "no route" is not, and no budget below 3.5 km avoided it. So the budget is
+// a preference over the alternatives rather than a hard constraint: when
+// every journey breaks it, the traveller gets them anyway and the caller is
+// told through Stats.WalkBudgetRelaxed. The second return value says whether
+// that happened.
+func dropLongWalks(in []Journey, budget gtfs.Seconds) ([]Journey, bool) {
+	if budget < 0 {
+		return in, false
+	}
+	kept := make([]Journey, 0, len(in))
+	for _, j := range in {
+		if j.Transit == nil || withinWalkBudget(*j.Transit, budget) {
+			kept = append(kept, j)
+		}
+	}
+	if len(kept) == 0 && len(in) > 0 {
+		return in, true
+	}
+	return kept, false
+}
+
+func withinWalkBudget(j raptor.Journey, budget gtfs.Seconds) bool {
+	for _, leg := range j.Legs {
+		if leg.Kind == raptor.LegWalk && leg.ArriveAt-leg.DepartAt > budget {
+			return false
+		}
+	}
+	return true
 }
 
 type candidate struct {

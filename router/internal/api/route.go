@@ -11,7 +11,13 @@ import (
 	"lokal/internal/gtfs"
 	"lokal/internal/plan"
 	"lokal/internal/raptor"
+	"lokal/internal/walk"
 )
+
+// maxTransferWalkCeilingMetres bounds what a caller may ask for. Past this the
+// parameter stops being a budget and starts being "show me everything", which
+// is what 0 is for.
+const maxTransferWalkCeilingMetres = 10000.0
 
 // istZone is the timezone a bare "now" is interpreted in. The feed is Mumbai
 // suburban rail, whose service day is Asia/Kolkata; using the server's local
@@ -44,7 +50,9 @@ type legDTO struct {
 	Line     string `json:"line,omitempty"`
 	Class    string `json:"service_class,omitempty"`
 	Headsign string `json:"headsign,omitempty"`
-	AC       bool   `json:"air_conditioned,omitempty"`
+	// Mode is "metro" or "suburban"; the UI colours and labels legs by it.
+	Mode string `json:"mode,omitempty"`
+	AC   bool   `json:"air_conditioned,omitempty"`
 	// Intermediate lists the stations passed through without changing.
 	Intermediate []string `json:"intermediate,omitempty"`
 }
@@ -73,7 +81,8 @@ type routeResponse struct {
 	Count    int          `json:"count"`
 	Journeys []journeyDTO `json:"journeys"`
 	Stats    statsDTO     `json:"stats"`
-	// Note explains an empty result, so a client need not guess.
+	// Note explains an empty result, or a result that breaks the walking
+	// budget, so a client need not guess.
 	Note string `json:"note,omitempty"`
 }
 
@@ -142,6 +151,25 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		opt.MaxAccessMetres = m
 	}
+	// The walking budget, in metres for consistency with max_walk, converted
+	// to seconds because that is what a footpath actually stores. 0 turns the
+	// budget off and returns every journey the search found, long walks
+	// included -- the search is correct either way, this only decides what we
+	// are willing to recommend.
+	if v := q.Get("max_transfer_walk"); v != "" {
+		m, err := strconv.ParseFloat(v, 64)
+		if err != nil || m < 0 || m > maxTransferWalkCeilingMetres {
+			writeError(w, r, s.log, http.StatusBadRequest, codeInvalidParameter,
+				fmt.Sprintf("max_transfer_walk must be metres between 0 and %.0f",
+					maxTransferWalkCeilingMetres), "max_transfer_walk")
+			return
+		}
+		if m == 0 {
+			opt.MaxTransferWalkSeconds = -1 // disabled
+		} else {
+			opt.MaxTransferWalkSeconds = walk.Seconds(m)
+		}
+	}
 
 	journeys, stats, err := s.planner.Plan(r.Context(), from.endpoint, to.endpoint, depart, day, opt)
 	if err != nil {
@@ -179,6 +207,13 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 		// was wrong with the request.
 		resp.Note = "no journey found; try a later departure, a different day, or a larger max_walk"
 		resp.Journeys = []journeyDTO{}
+	} else if stats.WalkBudgetRelaxed {
+		// Say so rather than quietly hand back a 45-minute walk: every journey
+		// found needs a longer walking transfer than the budget allows, and
+		// returning nothing for a destination that IS reachable would be worse.
+		resp.Note = "every journey found needs a walking transfer longer than " +
+			"max_transfer_walk; returning them anyway because the destination " +
+			"is otherwise unreachable"
 	}
 	writeJSON(w, s.log, http.StatusOK, resp)
 }
@@ -315,7 +350,14 @@ func (s *Server) journeyDTOs(journeys []plan.Journey, from, to endpoint) []journ
 					l.TrainNo = t.TrainNumber
 					l.RouteID = feed.Routes[leg.Route].GTFSRouteID
 					l.Line = lineOf(l.RouteID)
-					l.Class = t.ServiceClass
+					l.Mode = t.Mode
+					// "slow"/"fast" is a suburban distinction. Metro trips
+					// carry the pipeline's default "slow", which would assert
+					// something about the service that the source never says,
+					// so the field is omitted rather than passed through.
+					if t.Mode != "metro" {
+						l.Class = t.ServiceClass
+					}
 					l.Headsign = t.Headsign
 					l.AC = t.IsAC
 					for _, p := range leg.Intermediate {

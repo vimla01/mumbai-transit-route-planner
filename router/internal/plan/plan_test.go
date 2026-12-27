@@ -2,11 +2,13 @@ package plan_test
 
 import (
 	"context"
+	"math/rand"
 	"testing"
 
 	"lokal/internal/feedtest"
 	"lokal/internal/gtfs"
 	"lokal/internal/plan"
+	"lokal/internal/raptor"
 )
 
 // twoStationNetwork builds a street lattice with a station at each end of it
@@ -359,4 +361,106 @@ func TestRealNetworkAddressToAddress(t *testing.T) {
 	}
 	t.Logf("stats: %d access / %d egress candidates, %d A* searches, %d walk nodes settled",
 		stats.AccessCandidates, stats.EgressCandidates, stats.AccessSearches, stats.WalkNodesSettled)
+}
+
+// TestTheWalkingBudgetOnlyRemovesAdvice is the claim the budget rests on: it
+// filters what we recommend without changing what the engine found. If the
+// fastest journey ever changed, the budget would be altering answers rather
+// than suppressing bad advice, and it would belong nowhere near the planner.
+func TestTheWalkingBudgetOnlyRemovesAdvice(t *testing.T) {
+	f := feedtest.LoadRealFeed(t)
+	g := feedtest.LoadRealWalkGraph(t)
+	p, err := plan.NewPlannerWithOptions(f, g,
+		plan.PlannerOptions{AllowPartialCoverage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(20261227))
+	n := gtfs.StopIdx(f.NumStops())
+	checked, trimmed, emptied, relaxed := 0, 0, 0, 0
+	var worstKept gtfs.Seconds
+
+	for i := 0; i < 400; i++ {
+		o, d := gtfs.StopIdx(rng.Intn(int(n))), gtfs.StopIdx(rng.Intn(int(n)))
+		if o == d {
+			continue
+		}
+		depart := gtfs.Seconds(5*3600 + rng.Intn(16*3600))
+		from := plan.AtStop(o, plan.Point{Lat: f.StopLat[o], Lon: f.StopLon[o]})
+		to := plan.AtStop(d, plan.Point{Lat: f.StopLat[d], Lon: f.StopLon[d]})
+
+		off, _, err := p.Plan(context.Background(), from, to, depart, gtfs.Monday,
+			plan.Options{MaxTransferWalkSeconds: -1})
+		if err != nil || len(off) == 0 {
+			continue
+		}
+		on, st, err := p.Plan(context.Background(), from, to, depart, gtfs.Monday,
+			plan.Options{})
+		if err != nil {
+			t.Fatalf("planning with the budget failed: %v", err)
+		}
+		checked++
+		if st.WalkBudgetRelaxed {
+			relaxed++
+		}
+
+		if len(on) == 0 {
+			emptied++
+			t.Errorf("%s -> %s at %s: the budget removed all %d journeys",
+				f.StopIDs[o], f.StopIDs[d], depart, len(off))
+			continue
+		}
+		if len(on) < len(off) {
+			trimmed++
+		}
+		if best(on) != best(off) {
+			t.Errorf("%s -> %s at %s: fastest arrival moved %s -> %s",
+				f.StopIDs[o], f.StopIDs[d], depart, best(off), best(on))
+		}
+		// A walk over the budget may only survive when the budget was
+		// relaxed, which happens only when nothing else was on offer.
+		for _, j := range on {
+			if j.Transit == nil {
+				continue
+			}
+			for _, leg := range j.Transit.Legs {
+				if leg.Kind != raptor.LegWalk {
+					continue
+				}
+				d := leg.ArriveAt - leg.DepartAt
+				if d > worstKept {
+					worstKept = d
+				}
+				if d > plan.DefaultMaxTransferWalkSeconds && !st.WalkBudgetRelaxed {
+					t.Errorf("%s -> %s at %s: a %d s walking transfer survived "+
+						"without the budget being relaxed",
+						f.StopIDs[o], f.StopIDs[d], depart, d)
+				}
+			}
+		}
+	}
+
+	t.Logf("%d reachable pairs: %d lost an option, %d had the budget relaxed, "+
+		"%d returned nothing; longest walking transfer still offered %d s (%.0f m)",
+		checked, trimmed, relaxed, emptied, worstKept,
+		float64(worstKept)*(4.5*1000/3600))
+	if checked < 100 {
+		t.Fatalf("only %d pairs were reachable; the sample proves too little", checked)
+	}
+	if emptied > 0 {
+		t.Errorf("the budget made %d reachable pairs unreachable", emptied)
+	}
+	if trimmed == 0 {
+		t.Errorf("the budget removed nothing at all; it is not doing its job")
+	}
+}
+
+func best(js []plan.Journey) gtfs.Seconds {
+	out := js[0].Arrival
+	for _, j := range js {
+		if j.Arrival < out {
+			out = j.Arrival
+		}
+	}
+	return out
 }
