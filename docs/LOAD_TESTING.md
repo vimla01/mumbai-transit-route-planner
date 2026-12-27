@@ -73,7 +73,9 @@ cores.** At the knee k6 was using about 2.2 of them. Every number below is
 therefore a *lower bound* on what the engine would do with a generator on a
 separate machine.
 
-Constant-rate runs, 20–30s each:
+Constant-rate runs, 20–30s each. These are the **baseline**, before the
+heuristic change described further down; the after figures are in
+[What it bought](#what-it-bought).
 
 | offered req/s | dropped | station p95 | door-to-door p95 | 5xx |
 |---|---|---|---|---|
@@ -86,13 +88,27 @@ Constant-rate runs, 20–30s each:
 | 1500 | 630 | 515.6 ms | 855.4 ms | 0 |
 | 2000 | 6698 | 682.6 ms | 1.85 s | 0 |
 
+After both optimisations below, the same sweep:
+
+| offered req/s | dropped | station p95 | door-to-door p95 | 5xx |
+|---|---|---|---|---|
+| 200 | 0 | 2.2 ms | 16.7 ms | 0 |
+| 1500 | 0 | 2.0 ms | 15.9 ms | 0 |
+| 2000 | 262 | 104.2 ms | 197.4 ms | 0 |
+| 2500 | 1854 | 293.4 ms | 517.2 ms | 0 |
+
+**The knee moved from roughly 1,200 req/s to roughly 1,900.** Note that k6 is
+now a comparable consumer of the shared box, so part of what remains is the
+measurement rather than the engine.
+
 A ramp to 4000 req/s produced 109,860 dropped iterations, a door-to-door p95
 of 9.09 s, and the first real failures: 17% of door-to-door requests, which is
 the server's own 5 s `http.TimeoutHandler` cutting them off.
 
 ### What this says
 
-**Capacity is about 1,200 req/s for this mix.** Up to there, latency grows
+**Capacity is about 1,200 req/s for this mix** (≈1,900 after the two changes
+described below). Up to there, latency grows
 gently and nothing is dropped. Past it, the queue grows faster than it drains
 and latency goes superlinear — the classic shape.
 
@@ -220,25 +236,214 @@ in the top 60 allocation sites by object count, so across ~53,000 requests the
 pool served nearly all of them. The few allocations that do happen are
 consistent with `sync.Pool` being cleared at each GC, which is by design.
 
-### What to do about it, in priority order
+### What it led to: a cheaper heuristic
 
-Neither of these has been done. They are measured next steps, not claims.
+The profile pointed at one line, so that is what changed. `Graph.StraightLineM`
+(haversine) was replaced as the A\* heuristic by `Graph.ChordM`.
 
-1. **Cheapen the A\* heuristic.** An equirectangular approximation needs one
-   `cos` precomputed per search instead of three trig calls and an `asin` per
-   node popped. The catch is admissibility: A\* is only correct if the
-   heuristic never *over*estimates, so it needs a safety factor and
-   re-verification against the oracle and `Graph.checkEdgeLengths`. Worth
-   roughly 20-25% of server CPU if it holds.
-2. **Stop `spatial.Grid.Nearest` allocating.** It accounts for 580,503
-   allocated objects — 11.6% of all objects, ~23% of bytes, about 11 per
-   request — almost certainly a result slice that could be caller-provided or
-   pooled the way the searchers already are.
+Every node's position is projected once at load into Earth-centred Cartesian
+coordinates. The heuristic is then the **chord** — the straight line *through*
+the sphere — which costs three subtractions, three multiplications and a
+square root, with no trigonometry at all. The trig happens once per node at
+startup instead of once per node per search.
 
-A useful property of the first: it would make A\* faster *without* changing
-how many nodes it settles, which is exactly the variable
-`lokal_walk_nodes_settled` already records — so the load test can tell a real
-win from an accidentally easier workload.
+**Why a chord and not an equirectangular approximation.** The obvious cheap
+substitute can *over*estimate, and an over-estimating heuristic silently
+breaks A\*'s optimality — it would still return a path and still claim
+success. A chord is never longer than the arc it subtends, so it cannot
+over-estimate, by construction rather than by a tuning constant:
+
+```
+ChordM(u,v) <= StraightLineM(u,v) <= EdgeMetres(u,v)
+```
+
+and because a chord is a plain Euclidean distance it obeys the triangle
+inequality exactly, giving `h(u) <= w(u,v) + h(v)` — consistency, which is
+stronger than the admissibility A\* needs.
+
+**One real subtlety, caught by a test.** That inequality holds in exact
+arithmetic, not quite in float64. The Cartesian coordinates are around
+6.4e6 m, where an ulp is ~1.2e-9 m, and the chord subtracts two such numbers
+to get a difference of metres; haversine works from angle differences and
+never forms the large intermediate, so it is better conditioned. For two nodes
+60 m apart the computed chord came out a few nanometres *above* the computed
+arc — and a heuristic that over-estimates by nanometres is still not provably
+admissible. The fix is a deliberate margin: the heuristic's sphere is shrunk
+by one part in a million, which folds into the precomputed coordinates and so
+costs nothing at query time. That margin is ~1 mm per km, a hundred thousand
+times the rounding error it absorbs and a hundred times smaller than the
++-0.06 m the graph already loses by storing edge lengths as float32.
+
+`TestChordNeverExceedsGreatCircle` asserts the invariant over 200,000 random
+pairs on the real graph and is what found the floating-point case.
+
+### What it bought
+
+**Microbenchmark** (`make bench-walk`, A\* only, from an equally cool machine):
+
+| | before | after |
+|---|---|---|
+| median | 2.248 ms | **1.485 ms** (1.51x) |
+| nodes settled | 11,040 | 11,034 |
+
+Node counts are unchanged, which is the point: the heuristic is exactly as
+strong, so the entire gain is cheaper arithmetic rather than a different
+search. `lokal_walk_nodes_settled` in the load test says the same thing, which
+is why that metric is recorded.
+
+**A\* vs Dijkstra** (`make bench`, ratios within a single run, so machine state
+cancels):
+
+| | before | after |
+|---|---|---|
+| median | 1.59x | **2.42x** |
+| p95 | **0.79x** (A\* slower) | **1.03x** (A\* faster) |
+| nodes settled | 2.22x fewer | 2.22x fewer |
+
+This retires the Phase 6 retraction. A\* used to lose at p95 because "the
+haversine heuristic costs four trig calls per node where Dijkstra costs an
+addition" — that was true, and it is now fixed rather than merely explained.
+`docs/BENCHMARKS.md` is regenerated from the data and its verdict line changed
+on its own.
+
+**Under load** (same `make profile` method both times, 1200 req/s):
+
+| | before | after |
+|---|---|---|
+| heuristic share of server CPU | 28.3% | **5.2%** |
+| `walk.Searcher.search` share | 61.2% | 50.4% |
+| dropped iterations | 859 | **0** |
+| door-to-door p99 | 496 ms | **108 ms** |
+| station p99 | 148 ms | **47 ms** |
+
+**End to end, unprofiled:**
+
+| offered req/s | metric | before | after |
+|---|---|---|---|
+| 200 | door p95 | 25.6 ms | **18.1 ms** |
+| 1200 | door p95 | 144.6 ms | **18.4 ms** |
+| 1200 | station p95 | 48.9 ms | **2.9 ms** |
+| 1500 | dropped | 630 | **244** |
+
+### Reading those numbers honestly
+
+Three caveats, because the headline figures flatter the change.
+
+**The microbenchmark overstates it.** `BenchmarkAStar` picks node pairs at
+least 500 m apart across the whole graph and settles ~11,000 nodes per search.
+Real door-to-door walks settle a p95 of ~1,400. On shorter searches the
+per-node heuristic is a smaller slice of each query — fixed costs like snapping
+the coordinate to a node matter more — so 1.51x is the ceiling, not the typical
+case. The honest service-time figure is the 200 req/s row, far from
+saturation: **about 30% faster**, not 51%.
+
+**The 8x at 1200 req/s is a queueing effect, not an 8x speedup.** Near
+saturation, latency goes as roughly 1/(capacity - load), so a ~30% cut in
+service time collapses the queue and the percentile falls much further than
+the service time did. Both numbers are real; they measure different things.
+
+**Total server CPU barely moved** — 335% to 326% at the same offered rate.
+That is consistent with the above: the heuristic got ~5x cheaper, but at
+production search lengths it was a smaller share of each request than the
+microbenchmark implies, and the faster run also served slightly more requests
+because it dropped none.
+
+### Second round: the snapping index
+
+With the heuristic fixed, the profile's next line was `spatial.Grid.Nearest`
+at 9.3% of server CPU — and **all** of the haversine that remained. That is
+coordinate snapping, not searching: turning a lat/lon into the nearest
+walkable node, which every door-to-door request does at both ends.
+
+It had four separate costs, only one of which was obvious:
+
+1. **A haversine per candidate examined.** With 500 m cells over a 62k-node
+   graph, a query scans roughly 600 points across three rings. Six hundred
+   sines to return one node.
+2. **`sort.Slice` after every ring.** It sorted the whole accumulated list,
+   then truncated to k — re-sorting work already done, once per ring, through
+   a reflection-based swapper that allocates.
+3. **A slice allocated per ring**, because `ringCells` built and returned the
+   cell list before anything was scanned.
+4. **The result slice**, even for `NearestOne`, which needs exactly one.
+
+The fixes, in the same order:
+
+**Rank by squared chord.** The same trick as the heuristic: project every
+indexed point once at build time, then compare squared chords during the scan.
+No trigonometry and no square root. The chord grows monotonically with the
+arc, so the *selection* is identical — and exact haversine is still computed,
+but only for the handful of points actually returned, so the distance a user
+is shown is unchanged. The `maxDistM` test runs against that exact value; the
+chord pre-filter carries a tiny slack so it can only ever admit extra
+candidates, never discard a real one.
+
+**Insertion instead of sorting.** k is 1 to 8, so keeping a sorted array of
+the k best costs O(k) per candidate and allocates nothing. Ties still break on
+index, so equidistant points come back in the same order as before.
+
+**Walk the ring cells directly** rather than collecting them into a slice.
+
+**Let the caller own the buffer.** `NearestOne` keeps a one-element array on
+the stack and passes it in. Two details were needed to make that actually
+work: `search` fills a caller-owned struct through a pointer instead of
+returning one by value, and the top-k buffer is pre-sized rather than grown
+with `append`. Either on its own left the array on the heap — `append` can
+replace the backing array, which escape analysis treats as the array leaking.
+`go build -gcflags=-m` is what settled it, after a guess that was wrong.
+
+### What the second round bought
+
+`BenchmarkGraphNearest` on the real 61,729-node graph, cool start, same
+protocol before and after:
+
+| | before | after |
+|---|---|---|
+| per snap | 29,585 ns | **1,535 ns** (19.3x) |
+| bytes | 4,275 B | **0 B** |
+| allocations | 12 | **0** |
+
+Share of server CPU under load, from `make profile`:
+
+| | before | after |
+|---|---|---|
+| grid snapping | 9.34% | **1.65%** |
+
+And the capacity curve, which is the figure that survives this machine's
+thermal behaviour best, because dropped iterations are a threshold rather
+than a timing:
+
+| offered req/s | original | after chord heuristic | after grid rewrite |
+|---|---|---|---|
+| 1200 | 0 dropped | 0 dropped | 0 dropped |
+| 1500 | 630 dropped, door p95 855 ms | 244 dropped, 160 ms | **0 dropped, 15.9 ms** |
+| 2000 | 6,698 dropped | — | **262 dropped** |
+| 2500 | — | — | 1,854 dropped |
+
+**The knee moved from about 1,200 req/s to about 1,900** — roughly 1.6x — and
+at 1500 req/s the door-to-door p95 is now 15.9 ms against 855 ms originally.
+
+### One number deliberately not quoted
+
+Total server CPU in the profile fell from 326% to 168% at the same offered
+rate, which would read as halving the cost of a request. **That is not a claim
+this project makes**, because CPU-seconds are not comparable across runs on
+this chip: when it throttles, the same work occupies a core for longer and the
+profile records more CPU-seconds for it. The earlier profiles ran after long
+load sweeps, this one after a cooldown.
+
+Removing a 9.3% function cannot halve total CPU, and GC was not the hidden
+explanation either — `runtime.mallocgc` was 1.1% before and 1.4% after, so the
+~36 allocations per request that disappeared were never a meaningful CPU cost.
+The figures above — a cool-start microbenchmark, a profile share, and a
+drop-count threshold — are the ones that mean something.
+
+### Still outstanding
+
+`walk.nodeHeap.pop` is now the largest single line at 21% of server CPU, with
+`raptor.Searcher.Search` at 24%. The heap is a plain binary heap of
+`{int32, float64}`; a 4-ary heap trades more comparisons per level for far
+fewer cache misses and usually wins at this size. Unmeasured, so unclaimed.
 
 
 ## Thresholds

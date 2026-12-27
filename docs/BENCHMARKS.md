@@ -25,12 +25,12 @@ data and queries described here; nothing is quoted from a paper.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 267.3 us | 413.0 us | 1.54x |
-| p95 | 703.0 us | 1346.1 us | 1.91x |
-| p99 | 1040.4 us | 2085.7 us | 2.00x |
-| mean | 302.4 us | 523.1 us | 1.73x |
-| min | 4.4 us | 59.9 us | |
-| max | 1446.2 us | 2866.3 us | |
+| median | 118.1 us | 177.0 us | 1.50x |
+| p95 | 191.7 us | 438.4 us | 2.29x |
+| p99 | 239.3 us | 497.6 us | 2.08x |
+| mean | 113.6 us | 201.1 us | 1.77x |
+| min | 2.5 us | 28.5 us | |
+| max | 378.6 us | 784.0 us | |
 
 Work done per query:
 
@@ -46,9 +46,9 @@ Work done per query:
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 291231 | 471 | 7 |
-| RAPTOR (fresh searcher per query) | 580084 | 43849 | 53 |
-| TD-Dijkstra (pooled searcher) | 730683 | 43 | 0 |
+| RAPTOR (pooled searcher) | 105673 | 464 | 7 |
+| RAPTOR (fresh searcher per query) | 160944 | 43855 | 53 |
+| TD-Dijkstra (pooled searcher) | 199459 | 11 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
 a `sync.Pool`: reusing one turns 53 allocations per query into 7.
@@ -66,21 +66,16 @@ algorithms rather than two libraries' calling conventions.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 1774.6 us | 1920.0 us | 1.08x |
-| p95 | 6365.5 us | 5490.8 us | 0.86x |
-| mean | 2459.8 us | 2404.6 us | 0.98x |
+| median | 507.8 us | 1007.1 us | 1.98x |
+| p95 | 2158.1 us | 2439.5 us | 1.13x |
+| mean | 745.4 us | 1090.6 us | 1.46x |
 | nodes settled | 5096 | 11290 | 2.22x |
 
 **Distances identical on 68 of 68 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
 agreement is the evidence for that, not an assumption.
 
-> **A* wins at the median and loses in the tail.** It settles 2.2x fewer
-> nodes, but each one costs a haversine -- four trig calls and a square
-> root -- against Dijkstra's addition and comparison. On the long
-> journeys that make up p95, the heuristic prunes proportionally less
-> and the per-node arithmetic dominates. Fewer nodes explored is not the
-> same as faster, which is exactly why this is measured rather than
-> assumed.
+> A* is faster at every percentile AND settles fewer nodes, so the
+> heuristic pays for its per-node arithmetic on this graph.
 
 
 ## Door-to-door planning
@@ -89,10 +84,10 @@ agreement is the evidence for that, not an assumption.
 
 | | |
 |---|---|
-| median | 2566.0 us |
-| p95 | 26706.6 us |
-| p99 | 36248.8 us |
-| max | 37461.5 us |
+| median | 623.7 us |
+| p95 | 3735.6 us |
+| p99 | 4788.2 us |
+| max | 5175.0 us |
 | walk nodes settled per plan | 1328 |
 | RAPTOR routes scanned per plan | 611 |
 

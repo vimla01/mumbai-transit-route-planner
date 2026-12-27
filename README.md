@@ -132,10 +132,17 @@ machine specs and 1,000 seeded queries:
 Correctness match rate is printed beside the timings, because comparing two
 algorithms means nothing unless they compute the same thing.
 
-The A\* result is the interesting one: it settles **3.4x fewer nodes** than
-plain Dijkstra on the street graph, wins at the median, and **loses at p95** —
-the haversine heuristic costs four trig calls per node where Dijkstra costs an
+The A\* result was the interesting one: it settled far fewer nodes than plain
+Dijkstra on the street graph, won at the median, and **lost at p95** — the
+haversine heuristic cost four trig calls per node where Dijkstra costs an
 addition. Fewer nodes explored is not the same as faster.
+
+That is now fixed rather than merely explained. Profiling under load
+(`make profile`) showed the same heuristic burning 27% of all server CPU, so
+it was replaced by a chord distance over precomputed Cartesian coordinates —
+no trigonometry in the search at all. A\* now wins at **every** percentile
+(p95 ratio 0.79x → 1.03x) while settling exactly as many nodes. See
+[docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
 
 ## What Phase 7 produces
 
@@ -195,12 +202,51 @@ CPU-bound. But an i5-1334U is 2 performance cores plus 8 efficiency cores at
 | `encoding/json` | 1.8% |
 | `runtime.mallocgc` | 1.1% |
 
-Roughly **27% of all server CPU is trig inside the A\* heuristic** — the same
+Roughly **27% of all server CPU was trig inside the A\* heuristic** — the same
 cost Phase 6 found from the other direction when A\* lost at p95 despite
-settling 3.4x fewer nodes. The three things I had guessed at instead
+settling far fewer nodes. The three things I had guessed at instead
 (`http.TimeoutHandler`, JSON encoding, loopback TCP) came to under 3% of CPU
-combined. The measured next step is a cheaper, still-admissible heuristic;
-see [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
+combined.
+
+So the heuristic was replaced. Node positions are projected once at load into
+Earth-centred Cartesian coordinates, and the heuristic becomes the **chord**
+through the sphere: three subtractions, three multiplications and a square
+root, no trigonometry. A chord is never longer than the arc it subtends, so
+unlike an equirectangular approximation it cannot over-estimate and break
+A\*'s optimality — no tuning constant required.
+
+| | before | after |
+|---|---|---|
+| heuristic share of server CPU | 28.3% | **5.2%** |
+| `BenchmarkAStar` median | 2.248 ms | **1.485 ms** |
+| nodes settled per search | 11,040 | 11,034 |
+| door-to-door p95 @ 200 req/s | 25.6 ms | **18.1 ms** |
+| door-to-door p95 @ 1200 req/s | 144.6 ms | **18.4 ms** |
+
+Nodes settled are unchanged, which is the point — the heuristic is exactly as
+strong, so the gain is arithmetic rather than a different search. The 8x at
+1200 req/s is a queueing effect near saturation; the honest service-time
+improvement is the 200 req/s row, about 30%.
+
+The profile's next line was `spatial.Grid.Nearest` — coordinate snapping — at
+9.3% of CPU and all the remaining haversine. The same trick applied again
+(rank candidates by squared chord, compute exact haversine only for the few
+actually returned), plus two fixes the profile did *not* name: a `sort.Slice`
+called after every ring and then truncated to k, and a slice allocated per
+ring.
+
+| | before | after |
+|---|---|---|
+| `BenchmarkGraphNearest` | 29,585 ns | **1,535 ns** (19.3x) |
+| allocations per snap | 12 | **0** |
+| grid share of server CPU | 9.34% | **1.65%** |
+
+**Together the two rounds moved the capacity knee from ~1,200 to ~1,900 req/s.**
+At 1500 req/s the door-to-door p95 is now 15.9 ms with nothing dropped, against
+855 ms and 630 dropped before. Details, the caveats, the floating-point
+subtlety that needed a deliberate safety margin, and one tempting number the
+docs deliberately *don't* quote are in
+[docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
 
 ## Quickstart
 

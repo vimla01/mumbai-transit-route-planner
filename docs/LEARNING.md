@@ -680,10 +680,17 @@ The lesson is procedural: when a benchmark result surprises you, suspect the
 measurement before the algorithm.
 
 ### Fewer nodes explored is not faster
-A* settles 3.4x fewer nodes than Dijkstra on the street graph and still loses
-at p95, because its heuristic costs a haversine per node pushed — four trig
+A* settled far fewer nodes than Dijkstra on the street graph and still lost
+at p95, because its heuristic cost a haversine per node pushed — four trig
 calls and a square root — against an addition and a comparison. Node counts
 are a proxy for work, and a proxy can be wrong when the per-node cost differs.
+
+> **Later addendum.** This was diagnosed correctly and then left alone for too
+> long. Profiling the API under load showed the same haversine was 27% of all
+> server CPU, and replacing it with a chord over precomputed Cartesian
+> coordinates made A* win at every percentile while settling the same nodes.
+> The analysis above was right; the mistake was treating it as an explanation
+> rather than a to-do. See *A profile is worth a hundred guesses* below.
 
 ## The claim I had to retract
 
@@ -693,6 +700,10 @@ measurement was taken on a synthetic 3,600-node lattice with uniform edge
 lengths, which is close to the best case for a geometric heuristic. On the real
 street graph, with the measurement artifact removed, A* is about 1.5x faster at
 the median and *slower* at p95.
+
+(That p95 loss has since been fixed — not by re-measuring, but by making the
+heuristic cheaper. A* now wins at every percentile. The retraction stands as
+written: it was true of the code at the time.)
 
 Reporting a synthetic number as though it described the real system is the
 exact failure the project brief warns against: "do not claim any algorithm is
@@ -1121,3 +1132,295 @@ So iteration *n* issues the same query in every run, whatever the VU count.
 Otherwise two runs draw different queries and a latency difference can't be
 told apart from a difference in the workload — you lose the ability to say
 whether a change made anything faster.
+
+---
+
+# A profile is worth a hundred guesses
+
+The load test said capacity was ~1,200 req/s. The profile said 27% of all
+server CPU was trigonometry inside the A* heuristic. This is what came of
+acting on that.
+
+## Concepts
+
+### Precompute the expensive part of a distance
+
+Haversine costs two sines, two cosines, an arcsine and a square root, and the
+A* heuristic calls it once per node popped. But the *inputs* — each node's
+latitude and longitude — never change. Only the pairing changes.
+
+So project every node once at load onto a sphere in Cartesian coordinates:
+
+```
+x = R·cos(φ)·cos(λ),  y = R·cos(φ)·sin(λ),  z = R·sin(φ)
+```
+
+and the heuristic becomes the **chord** between two points, which is three
+subtractions, three multiplications and a square root. No trigonometry in the
+search at all. 62k nodes × 3 × 8 bytes ≈ 1.5 MB of memory to delete 27% of the
+CPU. The general move: when a hot function's arguments come from a small fixed
+set, the expensive part of it is usually loop-invariant in disguise.
+
+### Chord vs arc, and why the cheap approximation is the wrong one
+
+The obvious substitute is the equirectangular approximation. It is fast and
+accurate — and it can **over-estimate**, which silently destroys A*'s
+optimality guarantee. A* with an over-estimating heuristic still returns a
+path and still reports success; it is just not necessarily the shortest. You
+would need a safety factor, and you would have to justify its size.
+
+The chord needs no such argument, because a straight line through a sphere is
+never longer than the arc over its surface. That gives, for free:
+
+```
+ChordM(u,v) ≤ greatCircle(u,v) ≤ edgeMetres(u,v)
+```
+
+and since the chord is a plain Euclidean distance it satisfies the triangle
+inequality exactly, so `h(u) ≤ w(u,v) + h(v)` — **consistency**, which is
+stronger than admissibility and means no node is ever re-expanded.
+
+The accuracy loss is nothing at these scales: chord and arc differ by a
+relative (d/R)²/24, about three parts in a hundred million over a 5 km walk.
+Measured on the real graph, within 5 km the chord understates the arc by at
+most 5 mm — and essentially all of that 5 mm is the deliberate safety margin
+below, not the geometry.
+
+### Exact in mathematics, not quite in float64
+
+The inequality above is a theorem. The test still failed.
+
+The Cartesian coordinates are ~6.4×10⁶ m, where one ulp is ~1.2×10⁻⁹ m, and
+the chord subtracts two such numbers to get a difference of metres. That
+cancellation leaves an absolute error around 10⁻⁸ m. Haversine works from
+*angle differences* and never forms the large intermediate, so it is much
+better conditioned for short distances. Result: for two nodes 60 m apart, the
+computed chord came out a few nanometres **above** the computed arc.
+
+Nanometres do not matter physically. They matter logically: "provably
+admissible" stops being provable. The fix is to shrink the heuristic's sphere
+by one part in a million, which folds into the precomputed coordinates and
+costs nothing at query time. The margin is ~1 mm per km — a hundred thousand
+times the rounding error it absorbs, and still a hundred times *smaller* than
+the ±0.06 m the graph already loses by storing edge lengths as float32.
+
+The lesson worth keeping: a proof about real numbers is not a proof about
+floating point, and the gap shows up exactly where you subtract large numbers
+to get small ones.
+
+### Measure the thing that shouldn't change, too
+
+The headline was 1.51x on `BenchmarkAStar`. The number I actually trusted was
+**nodes settled: 11,040 before, 11,034 after**. Unchanged node counts prove
+the heuristic is exactly as strong, so the speedup is arithmetic rather than
+a search that got lucky or a workload that got easier. Without that control,
+"faster" and "exploring less thoroughly" are indistinguishable.
+
+The load test records the same quantity as `lokal_walk_nodes_settled`, which
+is why it is in there.
+
+## Reading your own numbers honestly
+
+Three things flattered this change, and all three needed saying out loud.
+
+**The microbenchmark overstates it.** `BenchmarkAStar` searches node pairs
+≥500 m apart across the whole graph, settling ~11,000 nodes. Real door-to-door
+walks settle a p95 of ~1,400. On shorter searches the per-node heuristic is a
+smaller slice of each query, so 1.51x is the ceiling, not the typical case.
+The defensible service-time number is from 200 req/s, far from saturation:
+**about 30%**.
+
+**An 8x percentile improvement is not an 8x speedup.** At 1200 req/s the
+door-to-door p95 went 144.6 ms → 18.4 ms. That is queueing: near saturation
+latency goes roughly as 1/(capacity − load), so a 30% cut in service time
+collapses the queue and the percentile falls much further than the service
+time did. Both numbers are true; quoting the 8x as a speedup would not be.
+
+**Total server CPU barely moved** — 335% → 326% at the same offered rate.
+Consistent with the above, and worth reporting precisely because it looks like
+it contradicts the headline.
+
+## Likely interview questions
+
+**You found the bottleneck was a heuristic. Why not just drop the heuristic
+and use Dijkstra?**
+Because the heuristic still wins — it settles 2.2x fewer nodes. The problem
+was never that A* explored badly, it was that each node cost four trig calls.
+Fix the constant factor and you keep the asymptotic win. After the change A*
+beats Dijkstra at every percentile instead of losing at p95.
+
+**Why a chord through the Earth rather than a faster flat-earth
+approximation?**
+Admissibility. Equirectangular can over-estimate, and an over-estimating
+heuristic breaks A*'s optimality silently — you still get a path, it just
+might not be shortest. A chord can never exceed its arc, so correctness falls
+out of geometry instead of a tuning constant I'd have to defend.
+
+**Doesn't a chord under-estimate, making the heuristic weaker?**
+Yes, by (d/R)²/24 — about 3 parts in 10⁸ over a 5 km walk. Node counts were
+identical before and after, so it cost nothing measurable. A weaker heuristic
+is safe anyway; a stronger one is what breaks correctness.
+
+**Your test failed on a theorem. What happened?**
+Floating point. The Cartesian coordinates are ~6.4 million metres and the
+chord subtracts them to get metres, so cancellation leaves ~10⁻⁸ m of error,
+while haversine is better conditioned because it works from angle differences.
+The computed chord could exceed the computed arc by nanometres. I shrank the
+heuristic's sphere by 1 ppm, which folds into the precomputed coordinates and
+costs nothing — a margin a hundred thousand times the error, and still smaller
+than the float32 quantisation the edge lengths already carry.
+
+**How do you know the speedup is real and not a different workload?**
+Nodes settled were unchanged, 11,040 vs 11,034. Same search, same strength,
+less arithmetic. That's the control.
+
+**What's the honest speedup number?**
+About 30% on service time, measured at 200 req/s where there's no queueing.
+The 1.51x microbenchmark searches 8x further than production queries do, and
+the 8x p95 improvement at 1200 req/s is a queueing effect near saturation.
+
+**What's next?**
+`spatial.Grid.Nearest` — 9.3% of server CPU, and all the haversine that's left
+is inside it. That's coordinate snapping, not the search. It also allocates
+~11 objects per request. *(Done — see below.)*
+
+---
+
+# The same trick twice, and an allocation that wouldn't die
+
+`spatial.Grid.Nearest` turns a coordinate into the nearest walkable node. Every
+door-to-door request does it at both ends. It was 9.3% of server CPU and all
+the haversine that remained after the heuristic change.
+
+## Concepts
+
+### Rank by a cheap monotone proxy, measure exactly at the end
+
+A nearest-neighbour scan over 500 m cells examines ~600 points to return one.
+The old code called haversine on every one of them.
+
+But a scan only needs to *order* candidates — it doesn't need their distances
+until it returns. The chord grows monotonically with the arc, so ranking by
+squared chord gives exactly the same winner, with no trigonometry and no
+square root. Exact haversine then runs on the handful of points actually
+returned, so the distance a user is shown is unchanged to the last bit.
+
+The general pattern: **separate the comparison key from the reported value.**
+A comparison key only has to be order-preserving; it can be far cheaper than
+the real quantity. Squared distances instead of distances is the classic case,
+and this is the same idea one step further.
+
+One care point: the `maxDistM` cutoff. Filtering on the cheap key risks
+dropping a point the exact test would have kept, so the pre-filter carries a
+small slack and the exact test runs on the survivors. Slack can only admit
+extra candidates, never lose a real one — the error is made safe by direction
+rather than by being small.
+
+### Sorting inside a loop you also truncate
+
+The old code appended everything in a ring to a list, called `sort.Slice`, then
+truncated to k. Per ring. Three times a query.
+
+That is three compounding mistakes: it re-sorted elements already in order, it
+sorted hundreds of items to keep one, and `sort.Slice` works through a
+reflection-based swapper that allocates. With k between 1 and 8, inserting
+into a sorted array of length k is O(k), allocation-free, and obviously
+correct. **When k is tiny and n is not, "sort then truncate" is the wrong
+shape** — you want a bounded insert.
+
+### `append` is why your stack buffer is on the heap
+
+Getting to zero allocations took two changes, and the second was not obvious.
+
+`NearestOne` keeps a one-element array on the stack and passes it in as
+backing storage. That still allocated. `go build -gcflags=-m` said
+`moved to heap: one`.
+
+First cause: the search returned its result struct **by value**, and that
+struct held a slice pointing at the caller's array — returning it makes the
+array escape. Fixed by filling a caller-owned struct through a pointer.
+
+It *still* allocated. Second cause: the insert did `buf = append(buf, ...)`.
+`append` may replace the backing array, so escape analysis treats the array as
+leaking regardless of whether it ever grows. Pre-sizing the buffer to k and
+tracking the fill count with an integer removed the last allocation.
+
+Worth remembering as a pair: **returning a struct by value can heap-allocate
+something it points at, and `append` on a borrowed buffer defeats stack
+allocation even when it never grows.** Neither is visible in the source; both
+are visible in `-gcflags=-m`. I guessed the first and was right, guessed the
+compiler would then be happy and was wrong.
+
+## What it bought
+
+`BenchmarkGraphNearest`, real 61,729-node graph, cool start both times:
+
+| | before | after |
+|---|---|---|
+| per snap | 29,585 ns | **1,535 ns** (19.3x) |
+| bytes | 4,275 B | **0 B** |
+| allocations | 12 | **0** |
+
+Grid snapping fell from 9.34% to 1.65% of server CPU, and the capacity knee
+moved from ~1,200 req/s to ~1,900. At 1500 req/s the door-to-door p95 is
+15.9 ms with nothing dropped, against 855 ms and 630 dropped originally.
+
+19x is more than removing trigonometry can explain on its own. Most of it is
+the per-ring `sort.Slice`: reflection, repeated work, and allocation in the
+hot loop. The haversine was the line the profile pointed at; the sort was the
+bigger cost sitting next to it. **A profile names a function, not a reason —
+you still have to read it.**
+
+## The number I did not report
+
+Total server CPU in the profile fell 326% → 168% at the same offered rate.
+That reads as halving the cost of a request, and it is in none of the docs,
+because removing a 9.3% function cannot halve total CPU and the arithmetic
+doesn't work. GC wasn't the hidden explanation either: `mallocgc` was 1.1%
+before and 1.4% after, so the ~36 allocations per request that disappeared
+were never costing meaningful CPU.
+
+The likely answer is that CPU-seconds aren't comparable across runs on this
+chip — when it throttles, the same work occupies a core longer and the profile
+records *more* CPU-seconds for it. The earlier profiles ran after long load
+sweeps; this one after a cooldown.
+
+So the claims rest on three things that do survive: a cool-start
+microbenchmark, a share-of-profile ratio measured within single runs, and a
+drop-count threshold. That is the fourth time on this project that a number
+moved for thermal reasons rather than code reasons.
+
+## Likely interview questions
+
+**You made a nearest-neighbour search 19x faster. What was actually slow?**
+Three things, and the one the profile named was not the biggest. It called
+haversine on every candidate it examined — about 600 per query — which I
+replaced with a squared-chord comparison on precomputed coordinates. But it
+also called `sort.Slice` after every ring and then truncated to k, which
+re-sorted finished work through a reflection-based swapper that allocates. And
+it built a slice of cell ids per ring. The trig was the visible cost; the sort
+was the larger one.
+
+**If you rank by chord, aren't the distances you return wrong?**
+No — ranking and reporting are separate. The chord is monotone in the arc, so
+it picks the same points; exact haversine then runs on just those, and the
+`maxDistM` cutoff is applied to the exact value. The returned distance is
+identical to before, which a brute-force test over all 61,729 real nodes
+checks on both the node and the distance.
+
+**How did you get to zero allocations?**
+A stack array for k=1, plus two fixes escape analysis forced. The search had
+returned its result struct by value while that struct pointed at the caller's
+array, so returning it made the array escape; it fills a caller-owned struct
+through a pointer now. And the insert used `append`, which can swap the
+backing array and so defeats stack allocation even when it never grows —
+pre-sizing to k and counting the fill removed it. `-gcflags=-m` told me both;
+I had guessed only the first.
+
+**Why not a k-d tree?**
+The grid was already the right structure — geographic points are extremely
+non-uniform and a grid degrades into empty cells rather than rebalancing, and
+ring expansion gives a three-line termination proof. None of what was slow was
+the index's shape. It was the constant factor inside the scan, which is
+exactly the thing a profile is good at finding and an asymptotic argument is
+not.
