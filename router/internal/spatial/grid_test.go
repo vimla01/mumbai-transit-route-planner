@@ -144,6 +144,14 @@ func TestAgreesWithBruteForce(t *testing.T) {
 								t.Fatalf("n=%d cell=%.0f k=%d maxD=%.0f: result %d distance %v, want %v",
 									n, cell, k, maxD, i, got[i].DistanceM, want[i].DistanceM)
 							}
+							// Index equality matters as well as distance: the
+							// scan ranks by chord rather than great-circle
+							// distance, so this is what pins the two orderings
+							// together, ties included.
+							if got[i].Index != want[i].Index {
+								t.Fatalf("n=%d cell=%.0f k=%d maxD=%.0f: result %d is point %d, want %d",
+									n, cell, k, maxD, i, got[i].Index, want[i].Index)
+							}
 						}
 					}
 				}

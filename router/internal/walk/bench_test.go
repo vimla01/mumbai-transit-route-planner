@@ -74,3 +74,45 @@ func loadGraphForBench(b *testing.B) *walk.Graph {
 	b.Log("no exported walk graph; benchmarking a synthetic lattice instead")
 	return latticeGraph(b, 60, 60)
 }
+
+// BenchmarkGraphNearest measures snapping a coordinate to the nearest walkable
+// node -- the first thing every door-to-door request does, twice.
+//
+// Profiling under load put spatial.Grid.Nearest at 9.3% of server CPU and all
+// of the remaining haversine, so it needs a number of its own rather than
+// being hidden inside the A* benchmarks.
+func BenchmarkGraphNearest(b *testing.B) {
+	g := loadGraphForBench(b)
+	pts := benchPoints(g, 256, 23)
+	hits := 0
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p := pts[i%len(pts)]
+		if _, _, ok := g.Nearest(p[0], p[1], 500); ok {
+			hits++
+		}
+	}
+	b.StopTimer()
+	// A benchmark where nothing is ever found would be measuring the empty
+	// path, so report the hit rate rather than assume it.
+	b.ReportMetric(float64(hits)/float64(b.N)*100, "%found")
+}
+
+// benchPoints draws reproducible query coordinates by jittering real node
+// positions, which is what an address lookup looks like: near the network but
+// not exactly on it.
+func benchPoints(g *walk.Graph, n int, seed int64) [][2]float64 {
+	rng := rand.New(rand.NewSource(seed))
+	total := int32(g.NumNodes())
+	out := make([][2]float64, 0, n)
+	for len(out) < n {
+		i := rng.Int31n(total)
+		// +-200 m, so some queries miss the 500 m radius and exercise the
+		// expanding-ring termination rather than only the lucky first cell.
+		out = append(out, [2]float64{
+			g.Lat[i] + (rng.Float64()*2-1)*200/111320.0,
+			g.Lon[i] + (rng.Float64()*2-1)*200/105000.0,
+		})
+	}
+	return out
+}

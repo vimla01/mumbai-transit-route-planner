@@ -54,6 +54,12 @@ type Graph struct {
 	EdgeMetres []float32
 	EdgeStart  []int32
 
+	// Earth-centred Cartesian coordinates, one per node, precomputed at load.
+	// These exist purely so the A* heuristic costs no trigonometry; see
+	// ChordM. 3 x 8 bytes x 62k nodes is about 1.5 MB, which buys back ~27%
+	// of this server's CPU under load (docs/LOAD_TESTING.md).
+	ecefX, ecefY, ecefZ []float64
+
 	index *spatial.Grid
 }
 
@@ -107,6 +113,7 @@ func Load(dir string) (*Graph, error) {
 
 	// 500 m cells keep a handful of nodes per cell at city density.
 	g.index = spatial.New(g.Lat, g.Lon, 500)
+	g.buildCartesian()
 
 	if err := g.checkEdgeLengths(); err != nil {
 		return nil, err
@@ -116,12 +123,16 @@ func Load(dir string) (*Graph, error) {
 
 // checkEdgeLengths enforces the precondition A* depends on.
 //
-// A*'s heuristic is the great-circle distance to the target. That only never
+// A*'s heuristic is a straight-line distance to the target. That only never
 // over-estimates while every edge is AT LEAST as long as the straight line
 // between its endpoints -- then h(u) <= straight(u,v) + h(v) <= w(u,v) + h(v)
 // by the triangle inequality, which is exactly the consistency A* needs. An
 // edge shorter than its own straight line breaks that, and A* starts returning
 // paths that are slightly too long while still claiming to be optimal.
+//
+// The check is made against the exact great-circle distance, which is the
+// stricter test: the heuristic itself uses the chord, which is never longer,
+// so passing here implies the chord bound holds too.
 //
 // Real street geometry always satisfies it: a way's length is measured along
 // its shape, which cannot be shorter than the chord between its ends. So a
@@ -260,8 +271,90 @@ func (g *Graph) Nearest(lat, lon, maxDistM float64) (int32, float64, bool) {
 	return n.Index, n.DistanceM, true
 }
 
-// StraightLineM is the great-circle distance between two nodes, which is the
-// A* heuristic.
+// StraightLineM is the exact great-circle distance between two nodes.
+//
+// This is the honest geodesic measure, used to validate the graph at load and
+// by the tests. The A* hot loop uses ChordM instead; see why there.
 func (g *Graph) StraightLineM(a, b int32) float64 {
 	return spatial.HaversineM(g.Lat[a], g.Lon[a], g.Lat[b], g.Lon[b])
+}
+
+// heuristicShrink makes the heuristic's sphere very slightly smaller than the
+// real one, which guarantees the chord stays under the arc even after
+// floating-point error.
+//
+// WHY IT IS NEEDED. In exact arithmetic a chord is never longer than its arc.
+// In float64 it can be, by a hair: the Cartesian coordinates are around
+// 6.4e6 m, where one ulp is about 1.2e-9 m, and ChordM subtracts two such
+// numbers to get a difference of metres. That cancellation leaves an absolute
+// error around 1e-8 m, while haversine -- which works from angle differences
+// and never forms the large intermediate -- is far better conditioned. So for
+// two nodes 60 m apart, the computed chord can come out a few nanometres above
+// the computed arc, and a heuristic that over-estimates, even by nanometres,
+// is no longer provably admissible. A test on the real graph caught exactly
+// this.
+//
+// Shrinking the radius by one part in a million scales every chord down by the
+// same factor, which costs nothing at query time because it folds into the
+// precomputed coordinates. The margin it creates is ~1 mm per km -- a hundred
+// thousand times the rounding error it has to absorb, and still a hundred
+// times SMALLER than the +-0.06 m quantisation the graph already carries from
+// storing edge lengths as float32. It weakens the heuristic by 0.0001%.
+const heuristicShrink = 1 - 1e-6
+
+// buildCartesian projects every node onto a sphere of radius EarthRadiusM,
+// once, so the heuristic can be a subtraction and a square root.
+func (g *Graph) buildCartesian() {
+	n := len(g.Lat)
+	g.ecefX = make([]float64, n)
+	g.ecefY = make([]float64, n)
+	g.ecefZ = make([]float64, n)
+	const r = spatial.EarthRadiusM * heuristicShrink
+	for i := 0; i < n; i++ {
+		phi := g.Lat[i] * math.Pi / 180
+		lambda := g.Lon[i] * math.Pi / 180
+		cosPhi := math.Cos(phi)
+		g.ecefX[i] = r * cosPhi * math.Cos(lambda)
+		g.ecefY[i] = r * cosPhi * math.Sin(lambda)
+		g.ecefZ[i] = r * math.Sin(phi)
+	}
+}
+
+// ChordM is the straight-line distance THROUGH the sphere between two nodes --
+// the chord, not the arc. It is the A* heuristic.
+//
+// WHY A CHORD RATHER THAN THE GREAT-CIRCLE DISTANCE. Profiling under load
+// showed 27% of all server CPU inside the heuristic, almost entirely in
+// math.Sin/Cos/Asin: haversine costs four transcendental calls for every node
+// A* pops. This costs three subtractions, three multiplications and a square
+// root, with no trigonometry at all, because the trig was done once at load.
+//
+// WHY IT IS STILL CORRECT. A chord is never longer than the arc it subtends,
+// so for any two nodes
+//
+//	ChordM(u,v) <= StraightLineM(u,v) <= EdgeMetres(u,v)
+//
+// where the second inequality is what checkEdgeLengths enforces. And ChordM
+// is a plain Euclidean distance in three dimensions, so it obeys the triangle
+// inequality exactly. Together those give
+//
+//	h(u) = ChordM(u,goal) <= ChordM(u,v) + ChordM(v,goal) <= w(u,v) + h(v)
+//
+// which is consistency -- strictly stronger than the admissibility A* needs,
+// and it means no node is ever re-expanded. An approximation such as the
+// equirectangular formula would have been faster still, but it can OVER-
+// estimate, which silently breaks optimality; this cannot, by construction.
+//
+// The first inequality holds in exact arithmetic but not quite in float64,
+// so the coordinates carry a deliberate margin; see heuristicShrink.
+//
+// The accuracy cost is nil in practice. Chord and arc differ by a relative
+// (d/R)^2/24, which over a 5 km walk is about 3 parts in 100 million -- far
+// below the centimetre that storing edge lengths as float32 already costs, so
+// A* explores the same nodes it did before.
+func (g *Graph) ChordM(a, b int32) float64 {
+	dx := g.ecefX[a] - g.ecefX[b]
+	dy := g.ecefY[a] - g.ecefY[b]
+	dz := g.ecefZ[a] - g.ecefZ[b]
+	return math.Sqrt(dx*dx + dy*dy + dz*dz)
 }

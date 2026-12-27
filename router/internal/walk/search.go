@@ -59,12 +59,14 @@ func (s *Searcher) setDistance(n int32, d float64) {
 
 // AStar returns the walking distance in metres from `from` to `to`.
 //
-// The heuristic is the great-circle distance to the target. It is ADMISSIBLE:
-// an edge's stored length is the geodesic length of the street geometry, which
-// is never shorter than the straight line between its endpoints, so no path
-// can be shorter than the straight line to the target. Admissibility is what
-// makes A* return the true shortest path rather than merely a good one -- an
-// over-estimating heuristic would be faster and sometimes wrong.
+// The heuristic is ChordM, the straight line through the sphere to the target.
+// It is CONSISTENT, and therefore admissible: an edge's stored length is the
+// geodesic length of the street geometry, which is never shorter than the
+// great-circle distance between its endpoints, which in turn is never shorter
+// than the chord. So no path can be shorter than the chord to the target.
+// Admissibility is what makes A* return the true shortest path rather than
+// merely a good one -- an over-estimating heuristic would be faster and
+// sometimes wrong. The full argument is on ChordM in graph.go.
 func (s *Searcher) AStar(from, to int32) (float64, Stats, bool) {
 	return s.search(from, to, true)
 }
@@ -94,7 +96,7 @@ func (s *Searcher) search(from, to int32, useHeuristic bool) (float64, Stats, bo
 		if !useHeuristic {
 			return 0
 		}
-		return s.g.StraightLineM(n, to)
+		return s.g.ChordM(n, to)
 	}
 
 	s.setDistance(from, 0)

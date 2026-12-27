@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"lokal/internal/feedtest"
+	"lokal/internal/spatial"
 	"lokal/internal/walk"
 )
 
@@ -399,4 +400,143 @@ func latticeGraph(tb testing.TB, rows, cols int) *walk.Graph {
 		tb.Fatal(err)
 	}
 	return g
+}
+
+// TestChordNeverExceedsGreatCircle locks in the property the A* heuristic
+// depends on.
+//
+// ChordM replaced a haversine heuristic because profiling found 27% of server
+// CPU inside the trig (docs/LOAD_TESTING.md). That trade is only safe while
+// the chord never exceeds the arc -- if it ever did, A* would over-estimate
+// and could return a path that is not the shortest while still reporting
+// success. Geometry guarantees it, but geometry is not what runs in
+// production, so it is asserted on the real graph.
+func TestChordNeverExceedsGreatCircle(t *testing.T) {
+	g := feedtest.LoadRealWalkGraph(t)
+	rng := rand.New(rand.NewSource(7))
+	n := int32(g.NumNodes())
+
+	var worstGapNear float64 // largest understatement within operational range
+	var worstGapAny float64
+	near := 0
+	for i := 0; i < 200_000; i++ {
+		a, b := rng.Int31n(n), rng.Int31n(n)
+		chord := g.ChordM(a, b)
+		arc := g.StraightLineM(a, b)
+
+		// The invariant. Any violation at all, however small, means the
+		// heuristic can over-estimate and A* is no longer guaranteed optimal.
+		if chord > arc {
+			t.Fatalf("chord %.9f m exceeds great-circle %.9f m for nodes %d,%d (by %.3g m); "+
+				"the A* heuristic would over-estimate and lose optimality",
+				chord, arc, a, b, chord-arc)
+		}
+
+		gap := arc - chord
+		if gap > worstGapAny {
+			worstGapAny = gap
+		}
+		// Quality only has to hold where walk searches actually run. The
+		// planner caps a street walk at a few km; the chord/arc gap grows as
+		// (d/R)^2, so it only becomes visible at tens of kilometres, which is
+		// a distance this search never covers.
+		if arc <= 5000 {
+			near++
+			if gap > worstGapNear {
+				worstGapNear = gap
+			}
+		}
+	}
+	t.Logf("200k random pairs: chord understates the arc by at most %.4f m overall, "+
+		"and %.6f m across the %d pairs within 5 km", worstGapAny, worstGapNear, near)
+
+	if near < 1000 {
+		t.Fatalf("only %d pairs within 5 km; the quality check is not exercised", near)
+	}
+	// Within operational range the understatement must stay far below the
+	// centimetre that float32 edge lengths already cost, or the heuristic
+	// would be weakened for nothing.
+	if worstGapNear > 0.01 {
+		t.Fatalf("within 5 km the chord understates the arc by up to %.6f m, "+
+			"which would weaken the heuristic", worstGapNear)
+	}
+}
+
+// TestChordHeuristicKeepsAStarOptimal re-checks the end-to-end property on the
+// real graph: whatever the heuristic, A* must agree with plain Dijkstra.
+func TestChordHeuristicKeepsAStarOptimal(t *testing.T) {
+	g := feedtest.LoadRealWalkGraph(t)
+	s := walk.NewSearcher(g)
+	rng := rand.New(rand.NewSource(11))
+	n := int32(g.NumNodes())
+
+	checked := 0
+	for attempt := 0; attempt < 4000 && checked < 150; attempt++ {
+		a, b := rng.Int31n(n), rng.Int31n(n)
+		if a == b {
+			continue
+		}
+		da, _, okA := s.AStar(a, b)
+		dd, _, okD := s.Dijkstra(a, b)
+		if okA != okD {
+			t.Fatalf("nodes %d->%d: A* reachable=%v but Dijkstra reachable=%v", a, b, okA, okD)
+		}
+		if !okA {
+			continue
+		}
+		checked++
+		if math.Abs(da-dd) > 1e-6 {
+			t.Fatalf("nodes %d->%d: A* %.6f m but Dijkstra %.6f m", a, b, da, dd)
+		}
+	}
+	if checked < 150 {
+		t.Fatalf("only %d reachable pairs checked", checked)
+	}
+	t.Logf("A* matched Dijkstra exactly on %d reachable pairs", checked)
+}
+
+// TestGraphNearestAgreesWithBruteForce checks coordinate snapping on the real
+// network against an exhaustive haversine scan of all 61,729 nodes.
+//
+// Grid.Nearest ranks candidates by squared chord rather than great-circle
+// distance, because a haversine per candidate was 9.3% of server CPU. The two
+// orderings are the same in theory; this is the check on the real data, and
+// it verifies the returned node AND the returned distance, since that distance
+// is added to the walking total a user is shown.
+func TestGraphNearestAgreesWithBruteForce(t *testing.T) {
+	g := feedtest.LoadRealWalkGraph(t)
+	rng := rand.New(rand.NewSource(31))
+	n := int32(g.NumNodes())
+
+	for q := 0; q < 150; q++ {
+		// Jitter off a real node so queries land near the network, like an
+		// address would, rather than in the sea.
+		seed := rng.Int31n(n)
+		qLat := g.Lat[seed] + (rng.Float64()*2-1)*300/111320.0
+		qLon := g.Lon[seed] + (rng.Float64()*2-1)*300/105000.0
+		const maxD = 500.0
+
+		bestIdx, bestD := int32(-1), math.Inf(1)
+		for i := int32(0); i < n; i++ {
+			d := spatial.HaversineM(qLat, qLon, g.Lat[i], g.Lon[i])
+			if d <= maxD && (d < bestD || (d == bestD && i < bestIdx)) {
+				bestIdx, bestD = i, d
+			}
+		}
+
+		got, gotD, ok := g.Nearest(qLat, qLon, maxD)
+		if (bestIdx >= 0) != ok {
+			t.Fatalf("query %d: grid found=%v but brute force found=%v", q, ok, bestIdx >= 0)
+		}
+		if !ok {
+			continue
+		}
+		if got != bestIdx {
+			t.Fatalf("query %d at %.6f,%.6f: grid returned node %d at %.4f m, "+
+				"brute force says node %d at %.4f m", q, qLat, qLon, got, gotD, bestIdx, bestD)
+		}
+		if math.Abs(gotD-bestD) > 1e-9 {
+			t.Fatalf("query %d: distance %.9f m, want %.9f m", q, gotD, bestD)
+		}
+	}
 }
