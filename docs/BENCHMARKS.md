@@ -12,33 +12,33 @@ data and queries described here; nothing is quoted from a paper.
 | OS / arch | linux/amd64 |
 | Go | go1.27.5 |
 | Feed version | 20260417 |
-| Stops | 123 |
-| Trips | 3141 |
-| Stop times | 53095 |
-| GTFS routes | 9 |
-| RAPTOR routes | 375 |
-| Footpaths | 40 |
+| Stops | 191 |
+| Trips | 3954 |
+| Stop times | 71110 |
+| GTFS routes | 12 |
+| RAPTOR routes | 387 |
+| Footpaths | 362 |
 
 ## RAPTOR vs time-dependent Dijkstra
 
-1000 seeded random (origin, destination, departure, day) queries, each run once and timed individually. 961 of them have a journey.
+1000 seeded random (origin, destination, departure, day) queries, each run once and timed individually. 974 of them have a journey.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 118.9 us | 174.0 us | 1.46x |
-| p95 | 190.5 us | 451.1 us | 2.37x |
-| p99 | 228.6 us | 498.5 us | 2.18x |
-| mean | 115.8 us | 204.5 us | 1.77x |
-| min | 1.9 us | 28.4 us | |
-| max | 459.0 us | 871.3 us | |
+| median | 140.5 us | 195.8 us | 1.39x |
+| p95 | 226.5 us | 483.3 us | 2.13x |
+| p99 | 283.2 us | 552.5 us | 1.95x |
+| mean | 135.6 us | 225.4 us | 1.66x |
+| min | 3.4 us | 37.9 us | |
+| max | 626.9 us | 830.9 us | |
 
 Work done per query:
 
 | RAPTOR | | TD-Dijkstra | |
 |---|---|---|---|
-| rounds | 3.7 | nodes settled | 1002 |
-| routes scanned | 659 | edges relaxed | 4639 |
-| stops visited | 7423 | | |
+| rounds | 3.9 | nodes settled | 1054 |
+| routes scanned | 728 | edges relaxed | 4842 |
+| stops visited | 8341 | | |
 
 **Correctness match rate: 100.0%** (1000 of 1000 queries agree on earliest arrival).
 
@@ -46,12 +46,12 @@ Work done per query:
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 107167 | 465 | 7 |
-| RAPTOR (fresh searcher per query) | 152269 | 43855 | 53 |
-| TD-Dijkstra (pooled searcher) | 200902 | 12 | 0 |
+| RAPTOR (pooled searcher) | 136562 | 818 | 9 |
+| RAPTOR (fresh searcher per query) | 223588 | 59215 | 56 |
+| TD-Dijkstra (pooled searcher) | 239752 | 7 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
-a `sync.Pool`: reusing one turns 53 allocations per query into 7.
+a `sync.Pool`: reusing one turns 56 allocations per query into 9.
 
 TD-Dijkstra's zero allocations are worth a note of their own. It first
 measured 3,361 allocations per query, all of them `container/heap`
@@ -62,16 +62,16 @@ algorithms rather than two libraries' calling conventions.
 
 ## A* vs Dijkstra on the walking network
 
-61729 nodes, 163368 directed edges. 256 seeded random node pairs at least 500 m apart; 68 are connected and timed, 188 lie in different components and are excluded.
+71199 nodes, 188980 directed edges. 256 seeded random node pairs at least 500 m apart; 74 are connected and timed, 182 lie in different components and are excluded.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 339.7 us | 890.5 us | 2.62x |
-| p95 | 1821.9 us | 2100.7 us | 1.15x |
-| mean | 650.1 us | 970.3 us | 1.49x |
-| nodes settled | 5096 | 11290 | 2.22x |
+| median | 399.2 us | 1255.5 us | 3.15x |
+| p95 | 1746.0 us | 3179.7 us | 1.82x |
+| mean | 618.0 us | 1415.0 us | 2.29x |
+| nodes settled | 4768 | 14722 | 3.09x |
 
-**Distances identical on 68 of 68 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
+**Distances identical on 74 of 74 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
 agreement is the evidence for that, not an assumption.
 
 > A* is faster at every percentile AND settles fewer nodes, so the
@@ -80,16 +80,16 @@ agreement is the evidence for that, not an assumption.
 
 ## Door-to-door planning
 
-100 jittered coordinate pairs near real stations, 09:00 on a weekday. 83 returned a journey; 4 were outside the walking network. The walk graph reaches 121 of 123 stations.
+100 jittered coordinate pairs near real stations, 09:00 on a weekday. 88 returned a journey; 4 were outside the walking network. The walk graph reaches 189 of 191 stations.
 
 | | |
 |---|---|
-| median | 464.4 us |
-| p95 | 3431.2 us |
-| p99 | 3716.5 us |
-| max | 3927.0 us |
-| walk nodes settled per plan | 1328 |
-| RAPTOR routes scanned per plan | 611 |
+| median | 1124.1 us |
+| p95 | 4905.6 us |
+| p99 | 5405.3 us |
+| max | 5597.7 us |
+| walk nodes settled per plan | 3351 |
+| RAPTOR routes scanned per plan | 737 |
 
 A plan is several A* searches plus one multi-source RAPTOR run, so it
 costs more than a bare stop-to-stop query -- that is the price of

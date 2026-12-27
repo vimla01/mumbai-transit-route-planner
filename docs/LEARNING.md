@@ -1826,3 +1826,422 @@ on a machine whose specs are written down in BENCHMARKS.md.
 It did, and `go mod tidy -diff` now runs in CI so it can't drift again. It was
 harmless, but it's exactly the class of thing that is invisible until a tool
 checks for it.
+
+---
+
+# Adding a second mode: a station name is not a station
+
+Wiring Mumbai Metro into the feed took the stop count from 123 to 191 and the
+trips from 3,141 to 3,954. Almost none of the difficulty was in the timetable.
+
+## Concepts
+
+### The identity bug that a name-keyed feed cannot see
+
+`stop_id_for(name)` had been correct for 123 stations because suburban station
+names are unique. They are not unique across *modes*. "Andheri" is a Western
+line station and a Metro Line 1 station **258 m apart**; "Ghatkopar" likewise.
+
+Key the stops on the bare name and the two merge into one stop with one
+coordinate. Nothing crashes. The feed loads, the stop count looks plausible,
+the oracle passes — and every journey that changes between a local and the
+metro is wrong by the four minutes of walking that the merge deleted.
+
+So metro stations carry an internal namespace, `M:ANDHERI`, which never
+reaches the feed: `stop_id` becomes `METRO_ANDHERI` and `stop_name` stays
+"Andheri". **Two stops may share a name in GTFS; they may not share an id.**
+That is the right model — there really are two stations called Andheri.
+
+The same mechanism does the opposite job where that is correct. Lines 1 and 3
+both call at Marol Naka and both get the same key, so they share one stop and
+interchange there, because OSM maps it as one station.
+
+### Where to put the namespace
+
+Not in the decoder. The decoder's job is to report what the source says, and
+the source says "ANDHERI" — which Andheri that is depends on the line it was
+read from, and only the builder knows that. Putting mode knowledge in the
+decoder would have made it lie about its input.
+
+### Two networks, two kinds of evidence
+
+Suburban matching checks every OSM result against Mobond's own coordinate for
+the station and refuses anything more than 400 m away. That table has almost
+no metro entries, so metro cannot use the same check.
+
+The wrong fix is to loosen the suburban check so one code path serves both.
+The right one is two paths: suburban keeps its reference-coordinate check,
+metro restricts candidates to OSM features tagged `station=subway` — which
+*cannot* match a suburban station — and then checks the line's consecutive
+spacing. Each network gets the strongest check its evidence supports.
+
+### A feed can be complete and useless
+
+With metro stops in the feed and no walking transfers to the suburban network,
+everything still worked. Metro-to-metro routed. Local-to-local routed. The
+stop count was right. What could not happen was the only reason to add metro:
+take a local to Andheri, change onto Line 1.
+
+The oracle saw it — reachability fell from the usual level to **440 of 1,000
+queries** — but only because the oracle happens to sample across the whole
+network. Nothing was *asserting* the two modes were connected.
+
+So the build now asserts it: if there are metro stops and not one of them has
+a walking transfer to a suburban stop, that is a hard error with the fix in
+the message. **The failure mode of adding a disconnected component is silence,
+so something has to go looking for it.**
+
+### Read the mode, do not infer it
+
+A metro trip has no train number and its service class is always the default
+"slow", so a consumer guessing from those fields prints `train  , slow`. The
+feed therefore states `lokal_mode` on both stops and trips and the router
+reads it. Inferring "this has no train number so it is probably a metro" would
+work until the first suburban trip with a missing number.
+
+### What needed no change at all
+
+The Go engine reads neither `routes.txt` nor `agency.txt` — RAPTOR routes are
+derived from stop sequences in `stop_times.txt`. So metro became routable with
+no change to the routing core: new trips, new stop patterns, new RAPTOR
+routes, automatically. The engine changes were all presentation.
+
+## Likely interview questions
+
+**You added a mode. What broke?**
+Nothing crashed, which was the problem. Station identity was keyed on the
+name, and "Andheri" names two stations 258 m apart on different networks.
+Merging them would have silently deleted the walk between them on every
+multimodal journey. The fix was to namespace the stop_id and keep the real
+name, since GTFS allows two stops to share a name but not an id.
+
+**How did you know the networks were disconnected?**
+The oracle's reachability dropped to 440 of 1,000 — but that was luck, not
+design: nothing asserted connectivity. So the build now fails if no metro stop
+has a walking transfer to a suburban stop. A disconnected component fails
+silently by default, so you have to test for it on purpose.
+
+**Why two matching code paths instead of one?**
+Because the evidence differs. Suburban matches are checked against the
+source's own coordinate for each station; that table has almost nothing for
+metro. Rather than weaken the suburban check to fit both, metro gets a
+different one — candidates restricted to subway-tagged OSM nodes, which can't
+match a suburban station at all, plus a line-spacing check.
+
+**Did the router need changing?**
+Not the routing. It builds RAPTOR routes from stop sequences and never reads
+routes.txt, so metro trips became routable for free. What changed was
+labelling: a metro leg has no train number, so the engine now reads a mode
+field from the feed rather than guessing from empty columns.
+
+---
+
+# A cache is a claim, and this one was lying
+
+## Concepts
+
+Adding metro meant re-exporting the walking network. The export came back with
+15 stations stranded — and five of them were suburban stations that had worked
+fine since Phase 2. Boisar was **17.8 km** from the nearest walk node. Nothing
+about adding a metro line should move Boisar.
+
+### Eliminating, not guessing
+
+The instinct is to suspect the thing you just changed. The discipline is to
+find evidence that *distinguishes* hypotheses instead of confirming one.
+
+| Suspect | Test | Result |
+|---|---|---|
+| Component filter dropped it | how many nodes were kept? | 66,701 of 66,701 — all of them |
+| Merge lost nodes | what was `merged_nodes`? | already 66,701 — loss was earlier |
+| The area genuinely has no footway | a neighbour in the same batch? | Kelve Road had a node **6 m** away |
+
+Each check killed a hypothesis without needing the next one to be true. That
+narrowed it to a single claim: batch 15 had downloaded, produced a graph, and
+that graph covered some of its stations and none of Boisar.
+
+Forcing a re-download of that one batch printed the answer:
+
+```
+WARNING polygon_part_empty: batch 15 part 3: ConnectionError:
+HTTPSConnectionPool(host='overpass-api.de', port=443): Max retries exceeded
+batch 15: 1820 nodes, 4310 edges from 10 part(s)    (was 874 nodes)
+```
+
+### Two opposite facts, one handler
+
+The fetch loop caught every exception, logged `polygon_part_empty`, carried
+on, and then wrote the cache marker as complete. But "empty" and "failed" are
+opposites:
+
+- **Overpass answered and there is no footway here.** True of a buffer over
+  open water. Skipping it is correct.
+- **Overpass could not be asked.** The area is *unknown*. Skipping it writes a
+  hole.
+
+Conflating them turned a momentary network blip into permanent corruption,
+because a cache is trusted by construction. Every run afterwards printed
+`batch 15: cached` and never looked again. The failure was invisible for
+months and only surfaced because an unrelated change made me re-read the
+coverage report.
+
+### Three properties a cache needs
+
+1. **Distinguish an answer from a non-answer.** `is_empty_response()` matches
+   the osmnx empty-result exceptions *by class name* — so it survives an
+   osmnx upgrade and does not import a private module — and treats everything
+   else as transport failure.
+2. **Retry what is retryable.** Three attempts, exponential backoff. A blip
+   now costs 15 seconds.
+3. **Refuse to stamp an incomplete result.** If a part is still unreachable,
+   the GraphML is saved so the next run has a head start, but the **marker is
+   not written** and the run reports an error. No marker means no trust means
+   re-download.
+
+The cache format version went 2 → 3, which invalidates every existing marker.
+That is the point: any batch could be hiding the same hole, and there is no
+way to tell a complete format-2 cache from a holed one — the format never
+recorded the difference. A schema that cannot express the thing you now need
+to check is a schema you have to retire.
+
+### Proving the tests can fail
+
+Eleven tests, mutation-tested against three deliberate regressions — every
+failure treated as empty (the original bug), completeness dropped from the
+staleness check, and retries disabled. All three were caught by a named test.
+A test that has never been seen to fail is a guess about what it covers.
+
+## Likely interview questions
+
+**Describe a bug that was hard to find.**
+A walking-network export had five stations with no nearby footpath, in an area
+that had worked for months. It wasn't the code I had just changed — it was a
+cache written during an unrelated run six weeks earlier. One refused TCP
+connection had been recorded as "this polygon has no footways", and because
+caches are trusted by construction, nothing ever re-checked it. I found it by
+eliminating the pipeline stages one at a time with counters that already
+existed: the kept-node count matched the merged-node count exactly, so
+everything after the download was innocent.
+
+**What's the actual defect — the exception handling or the cache?**
+The cache, and specifically its schema. Over-broad exception handling made the
+hole; the cache made it permanent and unfalsifiable. The marker recorded
+*that* a batch was fetched but not *how completely*, so no amount of later
+care could tell a good cache from a bad one. I bumped the format version,
+which invalidates everything, because that question is unanswerable for
+existing data.
+
+**Why not just catch the narrower exception?**
+I did, but catching `InsufficientResponseError` instead of `Exception` only
+stops this one. The general version is that "I got nothing" and "I couldn't
+ask" must never share a code path, and the durable artifact has to record
+which one happened. Narrow catches alone would have left the next
+unanticipated exception falling into the same trap.
+
+**Why match the exception by class name instead of importing it?**
+osmnx renamed it between 1.5 and 1.6, and it lives in a private module. An
+import would make the pipeline crash on one version and silently misbehave on
+the other — which is the same failure mode I was fixing.
+
+**You'd already written a comment about this exact bug. Why did it recur?**
+The comment documented it for the batch layer; the bug came back one layer
+down, per polygon-part. Writing down a lesson is not the same as enforcing it.
+What actually prevents it now is a structural check — the marker must record
+parts fetched and parts requested, and they must be equal — not a comment
+asking the next reader to remember.
+
+---
+
+# Transitive closure is a clique factory
+
+## Concepts
+
+RAPTOR requires the footpath set to be **transitively closed**: if you can walk
+A→B and B→C, there must be a direct A→C entry. Otherwise walking A→B→C burns an
+extra round, and RAPTOR reports a transfer the traveller never made.
+
+Phase 2 closed the set and measured the cost as small: 28 direct footpaths,
+12 added by closure, 40 total. Phase 8 added 68 metro stations and the set went
+to **362**. Trips grew 26%; footpaths grew **9×**.
+
+### Why it is superlinear
+
+Closure makes every connected component of the footpath graph a **complete
+graph**. A component of n stations contributes n(n−1) directed footpaths. The
+measured total is exactly Σ n(n−1) over the components — 362, to the entry.
+
+The components themselves are the whole story:
+
+```
+sizes: 10, 9, 8, 7, 5, 4, 4, 4, 3, 3, 3, 3, 2 ×11
+```
+
+The 10-station component alone yields 90 footpaths. It is south Mumbai:
+
+```
+CHARNI_ROAD, CHURCHGATE, CSMT, MARINE_LINES, + six Line 3 metro stations
+```
+
+Before metro, those four suburban stations sat in small separate components.
+Line 3 runs underneath them, each of its stations within 1,300 m of one or two
+of them — so the metro stations acted as **bridges**, merging components. The
+cap never changed. The cost of closure is not driven by how many footpaths you
+add; it is driven by whether what you add **joins things that were separate**.
+
+This is the same shape as union-find: adding one edge between two components of
+size a and b takes the closure from a(a−1) + b(b−1) to (a+b)(a+b−1), an
+increase of 2ab. One 1.2 km footpath can be worth dozens of entries.
+
+### Both consequences were measurable
+
+**RAPTOR slowed down.** Footpaths are relaxed once per round, so query cost
+tracks the closed set. Median went 118.9 µs → 287.5 µs — more than the 26%
+trip growth accounts for.
+
+**The router started advising 68-minute walks.** Sampling 400 random
+station-to-station queries, the longest walking transfer inside a returned
+journey was 5,129 m. It is genuinely Pareto-optimal for its transfer count, so
+RAPTOR is correct by the objective it was given. The objective is the problem,
+not the algorithm.
+
+## Likely interview questions
+
+**Why must the footpath set be transitively closed?**
+RAPTOR relaxes footpaths once per round, and a round *is* a transfer. If A→C
+is missing, reaching C from A costs two rounds, so the itinerary reports two
+transfers for one walk. Closure is what makes the transfer count mean
+something — it is a correctness requirement, not an optimisation.
+
+**What does closure cost?**
+It makes each connected component a clique: n(n−1) entries for n stations. So
+the cost is quadratic in component size, and the thing that drives it is
+*merging* components, not adding edges. When I added metro, six Line 3
+stations bridged four previously separate south-Mumbai clusters into one
+10-station component — 90 footpaths from that component alone, out of 362.
+
+**You can't have both closure and a distance cap. How do you resolve it?**
+You can't, and pretending otherwise is the bug. If A→B and B→C are each 1.2 km,
+A→C is 2.4 km and any 1.3 km cap breaks closure. I close exactly, record each
+entry's hop count, and warn above 2.5 km rather than dropping it — dropping
+would silently reintroduce the phantom-transfer bug the closure exists to
+prevent.
+
+**So your router tells people to walk 5 km. Is that a bug?**
+Not in the search — it's Pareto-optimal for its transfer count, and the oracle
+confirms RAPTOR agrees with time-dependent Dijkstra. It's a gap between the
+objective and what a traveller wants. The search is right; the *advice* needs
+a walking budget.
+
+---
+
+# The fix that proved itself wrong
+
+## Concepts
+
+The obvious way to stop a router advising a 5 km walk is to delete the long
+footpaths. Close the set as before, then drop everything over a budget B.
+
+There is even a proof that this is safe. The closure distance `w` is a
+shortest-path metric, so the triangle inequality holds, and for
+`S_B = {(u,v) : w(u,v) ≤ B}`:
+
+```
+w(u,v) + w(v,x) ≤ B   ⟹   w(u,x) ≤ w(u,v) + w(v,x) ≤ B
+```
+
+Every composed walk that *fits* the budget keeps its direct entry. Only walks
+the traveller has refused go missing. I implemented it, and the numbers were
+everything you would want: 362 footpaths down to 188, longest 7,183 m down to
+1,995 m, RAPTOR's median query 287 µs down to 144 µs, and across 397 sampled
+queries **not a single arrival time changed**.
+
+### Then the oracle failed
+
+RAPTOR and TD-Dijkstra went from 1000/1000 agreement to 11 disagreements.
+
+The proof is correct. It answers the wrong question. It shows the bounded set
+is closed for within-budget walks — it says nothing about whether **RAPTOR can
+find them**. RAPTOR keeps one label per (stop, round): the earliest arrival.
+And a stop reached *on foot* cannot be walked from again. Those two facts
+interact:
+
+```
+NERUL -> METRO_VIDHAN_BHAVAN, Saturday 04:13
+  RAPTOR       06:48:00
+  TD-Dijkstra  06:07:09
+```
+
+RAPTOR can reach Churchgate at 05:40 — by walking from CSMT. That beats the
+05:46 train arrival, so it owns the label. But a walked-to stop is not a legal
+walk origin, so the last 1,585 m to Vidhan Bhavan is unreachable, and the
+train arrival that *could* have walked it is shadowed by a better number.
+
+With the set closed this is impossible: the composed CSMT → Vidhan Bhavan
+footpath exists as one hop. **Closure is not a formality. It is the
+precondition that makes one label per stop sufficient.** I had read it as an
+implementation detail of transfer counting; it is load-bearing for
+completeness.
+
+### What a benchmark cannot tell you
+
+Every signal I had said the change was good. Fewer footpaths, faster queries,
+identical arrival times on 397 sampled queries. The sample was not wrong — it
+was measuring arrival times on queries where the answer happened not to
+change. The oracle was the only thing checking a *different* property: that
+the answer is optimal at all. A performance win and an unchanged golden are
+not evidence of correctness.
+
+### The fix that works
+
+Budget the advice, not the data. The footpath set stays closed, the search
+keeps every guarantee, and the filter runs on the journeys that come out:
+
+- **Per leg, not per journey.** Three 1 km transfers are three ordinary walks.
+  One 5 km transfer is the thing nobody does.
+- **A preference, not a constraint.** A hard 2 km budget left 5 of 387
+  reachable pairs with no journey at all, and no budget under 3.5 km avoided
+  that. So when every journey breaks the budget, they are returned anyway with
+  a note saying so. Making a reachable place unreachable is a worse failure
+  than giving long-winded advice.
+- **Exposed in the contract.** `max_transfer_walk`, with 0 meaning "show me
+  everything".
+
+Measured: 33 of 387 pairs lost an over-budget option, 5 had the budget
+relaxed, **0 returned nothing, and 0 fastest arrivals changed**.
+
+## Likely interview questions
+
+**Tell me about a change you reverted.**
+I bounded the footpath set by a walking budget. It halved query time and no
+arrival time changed across 397 sampled queries — and it was wrong. RAPTOR
+needs the footpath set transitively closed, because it keeps one label per
+stop per round and a stop reached on foot can't be walked from again. Removing
+the long composed footpaths made it miss journeys that were well inside the
+budget. The correctness oracle caught it; nothing else did.
+
+**You had a proof. What was wrong with it?**
+Nothing — it just proved a different statement. It showed the bounded set is
+closed for walks within the budget. The property I actually needed was that
+RAPTOR can *find* those walks, and that depends on RAPTOR's labelling, not on
+the metric. It's the difference between "the edge exists" and "the search can
+use it".
+
+**How did you find it, given every metric improved?**
+Only the oracle looks at the right property. Benchmarks measure speed, and my
+query sample compared arrival times on queries whose answers didn't change —
+both can look perfect while the search quietly stops being optimal. That's the
+argument for having a second, independent implementation: it's the only test
+that can tell you the answer is wrong rather than just different or slower.
+
+**Where does the budget live now, and why there?**
+In the planner, on the journeys the search returns. The search stays
+unconstrained and provably correct; the budget only decides what's worth
+recommending. That also makes it a per-request parameter instead of something
+baked into the feed at build time.
+
+**Why is it a preference rather than a hard limit?**
+Because I measured what a hard limit costs. At 2 km, 5 of 387 reachable pairs
+returned nothing — late-evening journeys from Vidhan Bhavan where the metro
+has stopped and the only way out genuinely is a 2.8 km walk. Returning "no
+route" for somewhere you can actually get to is a worse answer than a long
+walk, so the budget yields and the response says it yielded.

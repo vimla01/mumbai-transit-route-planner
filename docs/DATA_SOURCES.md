@@ -281,6 +281,16 @@ Mobond ships two spellings for some stations (`C/AMBARNATH` **and**
 spelling in the line's `index` is canonical; the other is stale data from an
 older revision and must be dropped, not merged.
 
+Phase 8 found a much sharper case of the same thing. `local/MM3WD/` — Metro
+Line 3 — contains **12 leftover station files that are Line 1's entire
+roster** (`ANDHERI`, `GHATKOPAR`, `ASALPHA`, `D N NAGAR`, `SAKI NAKA`, …),
+while Line 3's own `index` lists the 27 real Aqua stations from Cuffe Parade
+to Aarey JVLR. A decoder that walked the directory listing would have welded
+Line 1's stations into Line 3 and produced a plausible-looking phantom
+service. Keying on the `index` and warning `stale_station_file_ignored` for
+everything else is what prevents it — the warning is not noise, it is the
+check reporting that it fired 12 times.
+
 ### 4.5 Through-running services are listed TWICE — must be joined (CONFIRMED)
 186 official train numbers appear on **two different line indexes**, and the
 pattern is unambiguous:
@@ -467,6 +477,117 @@ entries. At 1,300 m the footpath graph is connected enough for composition to
 matter: closure adds **12** entries on top of 28 direct ones, the longest being
 Lower Parel → Mahalaxmi at 3,063 m over 3 hops. That is kept, flagged, because
 a closed set is what makes RAPTOR's transfer counts mean anything.
+
+#### 8.3b Phase 8: closure is quadratic, and metro made that visible
+
+Adding metro did not grow the footpath set proportionally — it grew it
+superlinearly, because **transitive closure turns every connected component
+into a clique**:
+
+| | before metro | with metro |
+|---|---|---|
+| direct footpaths (≤ 1,300 m) | 28 | 152 |
+| added by closure | 12 | **210** |
+| closed total | 40 | **362** |
+| flagged over 2.5 km | 1 | **124** |
+| longest | 3,063 m | **7,183 m** |
+
+The closed set is exactly Σ n(n−1) over the components of the direct-footpath
+graph — 362, to the entry. There are 23 components; the largest has **10**
+stations and therefore contributes 90 footpaths on its own:
+
+```
+CHARNI_ROAD, CHURCHGATE, CSMT, MARINE_LINES, METRO_CHURCHGATE_METRO,
+METRO_CSMT_METRO, METRO_GIRGAON, METRO_HUTATMA_CHOWK, METRO_KALBADEVI,
+METRO_VIDHAN_BHAVAN
+```
+
+Before metro those four suburban stations were in small, separate components.
+Line 3 runs underneath them and its stations are each within 1,300 m of one or
+two of them, which **merged the components**. Nothing about the cap changed;
+the walking geometry of south Mumbai did.
+
+Two measured consequences, neither of them cosmetic:
+
+1. **RAPTOR got slower.** Footpaths are relaxed once per round, so the cost is
+   proportional to the closed set. Median query time went from 118.9 µs to
+   287.5 µs — more than the 26% growth in trips explains on its own. See
+   `docs/BENCHMARKS.md`.
+2. **Very long walks are offered to travellers.** Sampling 400 random
+   station-to-station queries against the API, the longest walking transfer
+   that appeared inside a returned journey was **METRO_D_N_NAGAR →
+   METRO_BANGUR_NAGAR, 5,129 m — 68 minutes on foot**. It is Pareto-optimal
+   for its transfer count, so RAPTOR is right to return it by the stated
+   objective, and `max_walk` does not bound it because that parameter caps
+   access and egress only.
+
+#### 8.3c The fix, and the obvious fix that was wrong
+
+**The obvious fix: bound the closed set.** Close as before, then drop every
+entry longer than a walking budget B. It looks safe, and there is even a proof
+that it ought to be. The closure distance `w` is a shortest-path metric, so it
+obeys the triangle inequality, and for `S_B = {(u,v) : w(u,v) <= B}`:
+
+    w(u,v) + w(v,x) <= B  implies  w(u,x) <= w(u,v) + w(v,x) <= B
+
+so every composed walk that *fits* the budget still has its direct entry. It
+was implemented, and the results looked excellent: 362 footpaths fell to 188,
+the longest to 1,995 m, RAPTOR's median query time halved from 287 µs to
+144 µs, and across 397 sampled queries **not one arrival time changed**.
+
+**It was wrong, and the oracle caught it.** RAPTOR and TD-Dijkstra went from
+agreeing on 1,000 of 1,000 queries to disagreeing on 11. The proof above is
+correct but answers the wrong question: it shows the bounded set is closed
+*for walks within the budget*, not that RAPTOR can find them. RAPTOR keeps one
+label per (stop, round) — the earliest arrival — and a stop reached **on foot**
+cannot be walked from again. The worked case:
+
+```
+NERUL -> METRO_VIDHAN_BHAVAN, Saturday 04:13
+  RAPTOR    06:48   train to CSMT 05:18, walk to Kalbadevi, wait, metro
+  TD-Dijkstra 06:07:09   train to CHURCHGATE 05:46, walk 1,585 m
+```
+
+RAPTOR *can* reach Churchgate — at 05:40, by walking from CSMT. That walking
+arrival is earlier, so it owns the label, and a walked-to stop is not a valid
+walk origin. The 05:46 **train** arrival, which could have walked the last
+1,585 m, is shadowed by it. With the set closed this never bites, because the
+composed CSMT → Vidhan Bhavan footpath exists as a single hop. Remove it and
+RAPTOR silently loses journeys that are comfortably inside the budget.
+
+So closure is not a formality to be optimised around. It is the precondition
+that makes one label per stop sufficient.
+
+**The fix that works: budget the advice, not the data.** The footpath set stays
+fully closed, so the search keeps every guarantee. The budget is applied to the
+journeys that come out, in `router/internal/plan`:
+
+- Default **2,000 m** for a single walking transfer (≈27 minutes at 4.5 km/h),
+  per *leg* rather than per journey — three separate 1 km transfers are three
+  ordinary walks; one 5 km transfer is the thing nobody will do.
+- `max_transfer_walk` exposes it per request; `max_transfer_walk=0` turns it
+  off and returns everything the search found.
+- It is a **preference, not a constraint**. Measured over 387 reachable station
+  pairs, a hard 2 km budget left 5 of them with no journey at all — places like
+  Vidhan Bhavan late in the evening, where the metro has stopped and the only
+  way out really is a 2.8 km walk. No budget below 3.5 km avoided that. So when
+  *every* journey breaks the budget, they are returned anyway and the response
+  carries a note saying why.
+
+Measured on the shipped feed, 387 reachable pairs:
+
+| | |
+|---|---|
+| lost an over-budget option | 33 |
+| had the budget relaxed (nothing else on offer) | 5 |
+| returned nothing | **0** |
+| fastest arrival changed | **0** |
+
+The query that started this, `KHARGHAR → METRO_BANGUR_NAGAR`, now returns one
+journey whose longest walking transfer is 529 m. With `max_transfer_walk=0` the
+old options reappear — and they arrive at 11:33 and 13:33 against 10:50, which
+is the real point: the 68-minute walk was never the fast way, only the way with
+fewer changes.
 
 ### 8.4 Why Dadar is not here
 Dadar Western and Dadar Central share one coordinate (§4.3), so a walk graph
@@ -736,3 +857,103 @@ The three lines are not in the feed yet. Still outstanding:
 - **A metro oracle run.** The RAPTOR/TD-Dijkstra check should be re-run once
   metro is in the feed; a network with two modes and real interchange is a
   harder test than suburban rail alone.
+
+---
+
+## 11. The walk-graph cache bug (found during Phase 8)
+
+Adding 68 metro stations meant re-exporting the walking network, and the
+re-export came back *worse*. Stations that had been fine for four phases were
+suddenly stranded:
+
+```
+ERROR station_far_from_walk_network: BOISAR is 17842 m from the nearest kept walk node
+ERROR station_far_from_walk_network: UMROLI_ROAD is 13180 m ...
+ERROR station_far_from_walk_network: VANGAON is 10381 m ...
+ERROR station_far_from_walk_network: PALGHAR is 6637 m ...
+ERROR station_far_from_walk_network: VIRAR is 2642 m ...
+```
+
+Fifteen in all. The metro stations in the list were expected — they are new.
+Boisar was not. Nothing about adding a metro line should move Boisar.
+
+### 11.1 Ruling out the obvious suspects
+
+| Hypothesis | Evidence | Verdict |
+|---|---|---|
+| The component filter dropped Boisar's fragment | all 27 components kept, 66,701 of 66,701 nodes | innocent |
+| The merge lost nodes | `merged_nodes` was already 66,701 | innocent |
+| Boisar's batch was never downloaded | batch 15 existed, 874 nodes | *partly* |
+| Boisar's buffer genuinely has no footway | Kelve Road, same batch, had a node **6 m** away | innocent |
+
+So batch 15 had been downloaded, had produced a graph, and that graph covered
+some of its stations and none of Boisar. Forcing a re-download of that one
+batch reproduced the cause exactly:
+
+```
+WARNING polygon_part_empty: batch 15 part 3: ConnectionError:
+HTTPSConnectionPool(host='overpass-api.de', port=443): Max retries exceeded ...
+batch 15: 1820 nodes, 4310 edges from 10 part(s)
+BOISAR is 2946 m from the nearest kept walk node     (was 17842 m)
+```
+
+### 11.2 Root cause: a refused connection cached as an answer
+
+The per-part fetch loop caught **every** exception, logged it as
+`polygon_part_empty`, carried on — and then wrote the batch's cache marker as
+if the batch were complete. One refused TCP connection, months ago, was baked
+into an authoritative cache and never reconsidered. Every later run said
+`batch 15: cached` and moved on.
+
+The bug is that two opposite situations were given the same handler:
+
+- **Overpass answered, and the polygon contains no walkable way.** A buffer
+  over open water or bare hillside. This is a complete answer and skipping it
+  is right.
+- **Overpass could not be asked.** The area is *unknown*. Skipping it writes a
+  hole into the cache.
+
+This is the same class of bug the `CACHE_FORMAT_VERSION` comment already
+records for format 1 → 2. Writing that comment did not stop me making it again
+one layer down.
+
+### 11.3 The fix, in three parts
+
+1. **Tell the two apart.** `is_empty_response()` matches
+   `InsufficientResponseError` / `EmptyOverpassResponse` **by class name**, so
+   it does not depend on the installed osmnx version or import a private error
+   module. Everything else is a transport failure.
+2. **Retry transport failures.** `fetch_part()` makes
+   `PART_FETCH_ATTEMPTS = 3` attempts with exponential backoff from
+   `PART_RETRY_BASE_SECONDS = 5`. A blip costs 15 s, not a corrupt cache.
+3. **Refuse to stamp an incomplete batch.** If any part is still unreachable
+   after the retries, the GraphML is saved (so the next run has a head start)
+   but the **marker is not written**, and the run reports
+   `batch_incomplete_not_cached` as an *error*. Without a current marker the
+   batch is re-downloaded rather than believed.
+
+`CACHE_FORMAT_VERSION` went 2 → 3, which invalidates every existing marker —
+all sixteen batches were re-downloaded, because any of them could be hiding
+the same hole. Markers now carry `parts_requested` and `parts_fetched`, and
+`cache_is_current()` requires both to be present *and equal*; a format-2
+marker, which has neither, is stale by definition.
+
+### 11.4 Proving the tests can fail
+
+`pipeline/tests/test_walkgraph_cache.py` (11 tests) was mutation-tested
+against three deliberate regressions:
+
+| Mutation | Caught by |
+|---|---|
+| every failure treated as "empty" (the original bug) | `test_a_connection_failure_is_not_an_answer` |
+| `cache_is_current` ignores part completeness | `test_a_batch_missing_a_part_is_never_current` |
+| `PART_FETCH_ATTEMPTS = 1` (no retry) | `test_a_transient_failure_is_retried_and_succeeds` |
+
+### 11.5 What this means for the data
+
+A cache is a claim that the data was fetched. If the fetcher cannot
+distinguish "there is nothing there" from "I could not look", that claim is
+unfounded, and because caches are trusted by construction it is unfounded
+*permanently*. The project rule — *missing data must fail loudly* — was being
+honoured at the feed level and quietly broken one layer below it, where a
+missing download was recorded as a successful one.

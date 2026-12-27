@@ -27,20 +27,24 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | — | Independent GTFS validation | **done** |
 | — | Load testing (k6) | **done** |
 | — | Docker image + GitHub Actions CI | **done** |
-| 8 | Mumbai Metro (lines 1, 3, 7+2A) | **matched** — 69/69 stations resolved; not yet in the feed |
+| 8 | Mumbai Metro (lines 1, 3, 7+2A) | **done** — 68 metro stops in the feed, routable end to end |
 
 ## What Phase 1 produces
 
-A GTFS feed in `data/gtfs/` covering the Mumbai suburban network:
+A GTFS feed in `data/gtfs/` covering the Mumbai suburban network, plus Metro
+lines 1, 3 and 7+2A (Phase 8):
 
 | | |
 |---|---|
-| stops | 123 stations (Western, Central, Harbour, Trans-Harbour, Nerul–Uran) |
-| routes | 9 (line × slow/fast/semi-fast, plus flagged long-distance) |
-| trips | 3,141 (3,142 physical trains, 1 excluded as Sunday-only) |
-| stop_times | 53,095 |
-| calendar | 4 weekday services — **no Sunday service**, deliberately |
-| transfers | 163 — 123 same-station interchange times + 40 walking footpaths |
+| stops | 191 — 123 suburban (Western, Central, Harbour, Trans-Harbour, Nerul–Uran) + 68 metro |
+| routes | 12 — 9 suburban (`route_type=2`) + 3 metro (`route_type=1`) under a second agency |
+| trips | 3,954 — 3,141 suburban + 813 metro |
+| stop_times | 71,110 |
+| calendar | 4 weekday services — **no Sunday service**, and no weekend metro, deliberately |
+| transfers | 553 — same-station interchange times plus walking footpaths, 106 of them between metro and suburban |
+
+Metro and suburban stations that share a name are **separate stops**: `ANDHERI`
+and `METRO_ANDHERI` are 410 m apart and joined by a footpath, not merged.
 
 ## What Phase 3 produces
 
@@ -111,6 +115,7 @@ A read-only JSON API over the same engine (`make serve`):
 GET /health                                   what is loaded
 GET /stops                                    every station
 GET /route?from=&to=&depart=&day=             Pareto journeys, door to door
+    &max_transfer_walk=2000                   walking budget per transfer; 0 disables
 ```
 
 `from` and `to` take either `lat,lng` or a stop id, so the front end can send

@@ -401,7 +401,7 @@ the loading and the flags for nothing.
 |---|---|
 | `GET /health` | feed version and what is loaded — stops, trips, RAPTOR routes, walk nodes |
 | `GET /stops` | every station with coordinates |
-| `GET /route` | `from`, `to`, `depart`, `day`, optional `k` and `max_walk` |
+| `GET /route` | `from`, `to`, `depart`, `day`, optional `k`, `max_walk` and `max_transfer_walk` |
 
 `from` and `to` accept **either** `lat,lng` or a stop id. The front end will
 send coordinates; a human testing by hand wants to type `ANDHERI`. Naming a
