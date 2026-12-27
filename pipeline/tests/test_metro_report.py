@@ -157,3 +157,123 @@ class TestLineScope(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDuplicateNodeCollapsing(unittest.TestCase):
+    def test_folds_two_nodes_with_one_name_that_are_close(self):
+        pool = [
+            osm("Marol Naka", 19.10850, 72.87858, station="subway"),
+            osm("Marol Naka", 19.10815, 72.87949, station="subway"),
+        ]
+        out, collapsed = N.collapse_duplicate_nodes(pool)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(collapsed), 1)
+        name, spread, n = collapsed[0]
+        self.assertEqual((name, n), ("Marol Naka", 2))
+        self.assertLess(spread, N.DUPLICATE_NODE_MAX_M)
+
+    def test_leaves_far_apart_namesakes_ambiguous(self):
+        # Two real stations that happen to share a name must NOT be fused.
+        pool = [
+            osm("Churchgate", 18.93548, 72.82717, station="subway"),
+            osm("Churchgate", 18.90000, 72.80000, station="subway"),
+        ]
+        out, collapsed = N.collapse_duplicate_nodes(pool)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(collapsed, [])
+        # And they then surface as ambiguous rather than being picked.
+        _, _, ambiguous = metro_report._resolve_line(["CHURCHGATE"], out, {}, {})
+        self.assertIn("CHURCHGATE", ambiguous)
+
+    def test_the_threshold_has_margin_over_real_station_spacing(self):
+        # Closest genuinely different metro stations measured: 638 m.
+        self.assertLess(N.DUPLICATE_NODE_MAX_M, 638 / 2)
+
+    def test_collapsing_keeps_a_real_node_not_an_average(self):
+        a = osm("Eksar", 19.24038, 72.84345, station="subway")
+        b = osm("Eksar", 19.24032, 72.84342, station="subway")
+        out, _ = N.collapse_duplicate_nodes([a, b])
+        self.assertIn((out[0].lat, out[0].lon), [(a.lat, a.lon), (b.lat, b.lon)])
+
+
+class TestAliasScoping(unittest.TestCase):
+    """A metro alias must never be visible to the suburban build."""
+
+    def _write(self, body):
+        import tempfile
+        from pathlib import Path
+        d = tempfile.mkdtemp()
+        p = Path(d) / "aliases.csv"
+        p.write_text(
+            "timetable_name,osm_name,manual_lat,manual_lon,verified_m,note,scope\n"
+            + body, encoding="utf-8")
+        return p
+
+    def test_a_metro_row_is_hidden_from_the_global_scope(self):
+        p = self._write("ANDHERI,Andheri L1,,,,metro station,metro\n")
+        self.assertEqual(N.load_aliases(p), {})
+        self.assertEqual(N.load_aliases(p, scope="metro"), {"ANDHERI": "Andheri L1"})
+
+    def test_an_unscoped_row_is_visible_everywhere(self):
+        p = self._write("CSMT,Mumbai CSMT,,,112,OSM prefixes Mumbai,\n")
+        self.assertEqual(N.load_aliases(p), {"CSMT": "Mumbai CSMT"})
+        self.assertEqual(N.load_aliases(p, scope="metro"), {"CSMT": "Mumbai CSMT"})
+
+    def test_a_file_with_no_scope_column_behaves_as_before(self):
+        import tempfile
+        from pathlib import Path
+        d = tempfile.mkdtemp()
+        p = Path(d) / "aliases.csv"
+        p.write_text("timetable_name,osm_name,manual_lat,manual_lon,verified_m,note\n"
+                     "KALYAN,Kalyan Junction,,,90,OSM appends Junction\n",
+                     encoding="utf-8")
+        self.assertEqual(N.load_aliases(p), {"KALYAN": "Kalyan Junction"})
+
+
+class TestAliasLookupKey(unittest.TestCase):
+    def test_a_name_with_punctuation_finds_its_alias(self):
+        # Regression: load_aliases keys on normalise(), so _resolve_line must
+        # look up the same way. "CHAKALA(JB NAGAR)" normalises to
+        # "CHAKALA JB NAGAR" and a raw-name lookup silently missed it.
+        pool = [osm("Chakala - J.B. Nagar", 19.1110, 72.8600, station="subway")]
+        aliases = {N.normalise("CHAKALA(JB NAGAR)"): "Chakala - J.B. Nagar"}
+        resolved, unmatched, _ = metro_report._resolve_line(
+            ["CHAKALA(JB NAGAR)"], pool, aliases, {})
+        self.assertEqual(unmatched, [])
+        self.assertEqual(resolved["CHAKALA(JB NAGAR)"].name, "Chakala - J.B. Nagar")
+
+
+class TestShippedAliasFile(unittest.TestCase):
+    """Checks on pipeline/aliases.csv that need no downloaded data."""
+
+    def setUp(self):
+        self.rows = N.read_csv_rows(N.ALIASES_CSV)
+        self.metro = [r for r in self.rows
+                      if (r.get("scope") or "").strip().lower() == "metro"]
+
+    def test_every_metro_row_records_why(self):
+        for r in self.metro:
+            self.assertTrue((r.get("note") or "").strip(),
+                            f"{r['timetable_name']} has no note")
+
+    def test_no_metro_row_claims_a_verified_distance(self):
+        # There is no reference coordinate to measure against for metro, so a
+        # number here would be invented. See docs/DATA_SOURCES.md 10.5.
+        for r in self.metro:
+            self.assertEqual((r.get("verified_m") or "").strip(), "",
+                             f"{r['timetable_name']} claims a verified_m")
+
+    def test_names_that_exist_on_both_networks_are_metro_scoped(self):
+        # ANDHERI and GHATKOPAR name a suburban station too. An unscoped row
+        # for either would be a false statement in the sign-off record.
+        scoped = {(r.get("timetable_name") or "").strip() for r in self.metro}
+        for shared in ("ANDHERI", "GHATKOPAR"):
+            matching = [r for r in self.rows
+                        if (r.get("timetable_name") or "").strip() == shared]
+            self.assertTrue(matching, f"{shared} row missing")
+            self.assertIn(shared, scoped)
+
+    def test_the_suburban_alias_set_is_unchanged_by_the_metro_rows(self):
+        glob = N.load_aliases()
+        for r in self.metro:
+            self.assertNotIn(N.normalise(r["timetable_name"]), glob)

@@ -74,7 +74,9 @@ def _resolve_line(
         if name in manual:
             resolved[name] = manual[name]
             continue
-        key = N.normalise_metro(aliases.get(name, name))
+        # load_aliases() keys on normalise(), so look up with the same key --
+        # the raw name misses anything with punctuation, e.g. CHAKALA(JB NAGAR).
+        key = N.normalise_metro(aliases.get(N.normalise(name), name))
         cands = by_key.get(key, [])
         if len(cands) == 1:
             resolved[name] = cands[0]
@@ -154,11 +156,17 @@ def run(zip_path: Path, osm_path: Path, out: "object" = sys.stdout) -> int:
 
     osm = N.load_osm_stations(osm_path)
     pool = N.subway_stations(osm)
-    aliases = N.load_aliases()
+    pool, collapsed = N.collapse_duplicate_nodes(pool)
+    aliases = N.load_aliases(scope="metro")
     manual = N.load_manual_coords()
 
-    p(f"OSM features: {len(osm)} total, {len(pool)} tagged station=subway")
+    p(f"OSM features: {len(osm)} total, {len(pool)} usable station=subway")
     p(f"aliases.csv: {len(aliases)} aliases, {len(manual)} manual coordinates")
+    if collapsed:
+        p(f"\nDUPLICATE NODES FOLDED (same name, within "
+          f"{N.DUPLICATE_NODE_MAX_M:.0f} m -- one station mapped twice):")
+        for name, spread, n in collapsed:
+            p(f"  {n}x {name}, {spread:.0f} m apart")
 
     needs_review = 0
     with zipfile.ZipFile(zip_path) as zf:
@@ -188,6 +196,22 @@ def run(zip_path: Path, osm_path: Path, out: "object" = sys.stdout) -> int:
             else:
                 p("  consecutive spacing: all resolved pairs within "
                   f"{MIN_GAP_M:.0f}-{MAX_GAP_M:.0f} m")
+
+            # Two stations resolving to one node means a wrong alias: the
+            # suburban matcher checks this and metro must too, because
+            # nothing else would notice until journeys started teleporting.
+            seen: dict[tuple[float, float], str] = {}
+            clashes = []
+            for name, v in resolved.items():
+                at = _pos(v)
+                if at in seen:
+                    clashes.append((seen[at], name, at))
+                seen[at] = name
+            if clashes:
+                p("\n  COLLISION -- two stations resolved to the same node:")
+                for a, b, at in clashes:
+                    p(f"    {a} and {b} -> {at[0]:.5f},{at[1]:.5f}")
+                needs_review += len(clashes)
 
             if ambiguous:
                 p("\n  AMBIGUOUS -- one name, several subway nodes. Pick one in "

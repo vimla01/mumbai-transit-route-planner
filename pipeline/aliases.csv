@@ -11,7 +11,21 @@
 # manual_lat/manual_lon are a last resort for a station OpenStreetMap does not
 # have. They are a single factual location, recorded with its source.
 #
-timetable_name,osm_name,manual_lat,manual_lon,verified_m,note
+# scope limits a row to one network. Empty means every caller, as before.
+# "metro" means Mumbai Metro only -- needed because ANDHERI and GHATKOPAR name
+# a suburban station AND a Metro Line 1 station, and the metro ones are OSM's
+# "Andheri L1" and "Ghatkopar L1". An unscoped row would be a false claim
+# about the suburban station.
+#
+# METRO ROWS CARRY NO verified_m. The suburban rows were checked against
+# Mobond's own coordinate for the station; that table has almost no metro
+# entries (0 of 27 on Line 3), so there is nothing to measure against. They
+# were checked differently -- see docs/DATA_SOURCES.md 10.5 -- by restricting
+# candidates to OSM features tagged station=subway, which cannot match a
+# suburban station at all, and then requiring the whole line's consecutive
+# spacing to stay plausible. The note on each row records the evidence.
+#
+timetable_name,osm_name,manual_lat,manual_lon,verified_m,note,scope
 BELAPUR CBD,CBD Belapur,,,5,word order differs
 SHEMATIKHAR,Ranjanpada,,,6,"OSM uses the newer name Ranjanpada; same location"
 MANASAROVAR,Mansarovar,,,7,spelling
@@ -29,3 +43,15 @@ CHUNABHATTI,Chuna Bhatti,,,55,spacing
 KALYAN,Kalyan Junction,,,90,OSM appends Junction
 CSMT,Mumbai CSMT,,,112,OSM prefixes Mumbai
 GAVHAN,,18.9390661,73.0177371,,"not present in OSM (new Nerul-Uran line station); coordinate from mumbaidb all_stations_lat_lon.csv, sanity-checked as lying between Kharkopar and Shematikhar"
+ANDHERI,Andheri L1,,,,"METRO LINE 1, not the Western line station 776 m away; OSM suffixes L1",metro
+GHATKOPAR,Ghatkopar L1,,,,"METRO LINE 1, not the Central line station 920 m away; OSM suffixes L1",metro
+WESTERN EXP HIGHWAY,Western Express Highway,,,,timetable abbreviates Express,metro
+CHAKALA(JB NAGAR),Chakala - J.B. Nagar,,,,punctuation and spacing of J.B. Nagar,metro
+CSMT METRO,Chhatrapati Shivaji Maharaj Terminus,,,,"timetable abbreviates; subway node 221 m from the Line 3 alignment, distinct from the suburban Mumbai CSMT",metro
+JSS METRO,Jagannath Shankar Sheth Metro,,,,JSS is the timetable initialism for Jagannath Shankar Sheth,metro
+SIDDHIVINAYAK,Siddhivinayak Temple,,,,OSM appends Temple,metro
+BKC,Bandra Kurla Complex,,,,BKC is the timetable initialism,metro
+CSMI AIRPORT - T1 (DOMESTIC),Chhatrapati Shivaji Maharaj International Airport - T1,,,,timetable abbreviates CSMI and adds (DOMESTIC),metro
+CSMI AIRPORT - T2 (INTERNATIONAL),Chhatrapati Shivaji Maharaj International Airport - T2,,,,timetable abbreviates CSMI and adds (INTERNATIONAL),metro
+DAHISAR (EAST),Dahisar (East) [Line 7],,,,"OSM has three nodes within 120 m tagged [Line 7]/[Line 2]/[Line 9]; MMAD is the Line 7 + 2A through service, which arrives on Line 7",metro
+MANDAPESHWAR,Mandapeshwar - I.C. Colony,,,,OSM appends I.C. Colony,metro

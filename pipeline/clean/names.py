@@ -99,6 +99,56 @@ def subway_stations(osm: list["OsmStation"]) -> list["OsmStation"]:
     return [o for o in osm if o.station == "subway"]
 
 
+#: Two subway nodes sharing a name and sitting closer than this are taken to
+#: be one station. 250 m is chosen against the measured minimum spacing
+#: between genuinely different metro stations, 638 m: there is a 2.5x margin,
+#: so this cannot quietly fuse two real stations. Anything further apart is
+#: reported as ambiguous and left for a human.
+DUPLICATE_NODE_MAX_M = 250.0
+
+
+def collapse_duplicate_nodes(
+    pool: list["OsmStation"], max_m: float = DUPLICATE_NODE_MAX_M
+) -> tuple[list["OsmStation"], list[tuple[str, float, int]]]:
+    """Fold OSM nodes that are the same station recorded more than once.
+
+    WHY THIS IS NOT THE AUTO-MERGE THE PROJECT FORBIDS
+    That rule is about fuzzy name matching joining two DIFFERENT stations.
+    This joins nodes whose names are already exactly equal after
+    normalisation and which sit within `max_m` of each other -- OSM mapping
+    the same station twice, or the two halves of one interchange that OSM
+    itself does not distinguish (Marol Naka carries no line suffix, unlike
+    Dahisar (East), which OSM tags [Line 7] / [Line 2] / [Line 9]).
+
+    It is also not silent: the collapses are returned so the caller can print
+    them, and a pair further apart than `max_m` is left ambiguous instead.
+
+    The first node of each group wins. Averaging the positions would invent a
+    coordinate that is not any station's, and at these distances it would
+    change nothing.
+
+    Returns (deduplicated pool, [(name, metres apart, how many), ...]).
+    """
+    groups: dict[str, list[OsmStation]] = {}
+    for o in pool:
+        groups.setdefault(normalise(o.name), []).append(o)
+
+    out: list[OsmStation] = []
+    collapsed: list[tuple[str, float, int]] = []
+    for members in groups.values():
+        if len(members) == 1:
+            out.append(members[0])
+            continue
+        spread = max(haversine_m(a.pos, b.pos)
+                     for a in members for b in members)
+        if spread <= max_m:
+            out.append(members[0])
+            collapsed.append((members[0].name, spread, len(members)))
+        else:
+            out.extend(members)  # too far apart to be one station: stay ambiguous
+    return out, collapsed
+
+
 def haversine_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     """Great-circle distance in metres between (lat, lon) pairs."""
     radius = 6371000.0
@@ -132,11 +182,23 @@ class Alias:
     note: str
 
 
-def load_aliases(path: Path | None = None) -> dict[str, str]:
+def load_aliases(path: Path | None = None, scope: str | None = None) -> dict[str, str]:
     """Load hand-verified aliases -> {normalised timetable name: OSM name}.
 
     The file is the human sign-off record. Every row was checked by eye against
     the coordinate distance printed by `suggest_aliases`.
+
+    WHY ROWS CAN BE SCOPED
+    Some station names belong to two different networks. "ANDHERI" is a
+    Western line station AND a Metro Line 1 station, 700 m apart, and the
+    metro one is OSM's "Andheri L1". A global row saying
+    `ANDHERI -> Andheri L1` would be a false statement about the suburban
+    station even though suburban matching happens to prefer its exact match
+    and would never read it.
+
+    So a row may carry `scope`. An empty scope means every caller, as before.
+    A row scoped "metro" is returned only when `scope="metro"` is asked for,
+    which is what keeps metro decisions out of the suburban build.
     """
     path = path or ALIASES_CSV
     out: dict[str, str] = {}
@@ -146,10 +208,14 @@ def load_aliases(path: Path | None = None) -> dict[str, str]:
     for row in read_csv_rows(path):
         tt = (row.get("timetable_name") or "").strip()
         osm = (row.get("osm_name") or "").strip()
+        row_scope = (row.get("scope") or "").strip().lower()
         if not tt or not osm:
             continue
+        if row_scope and row_scope != (scope or ""):
+            continue
         out[normalise(tt)] = osm
-    log.info("loaded %d station aliases from %s", len(out), path)
+    log.info("loaded %d station aliases from %s (scope=%s)",
+             len(out), path, scope or "global")
     return out
 
 
