@@ -57,6 +57,11 @@ type Trip struct {
 	TimesStart int32
 	// Service attributes carried through from the pipeline.
 	ServiceClass string
+	// Mode is "metro" or "suburban", straight from the feed's lokal_mode.
+	// It is read rather than inferred: a metro trip carries no train number
+	// and its service class is always the default "slow", so a consumer
+	// guessing from those fields would label it "train , slow".
+	Mode         string
 	TrainNumber  string
 	IsAC         bool
 	LongDistance bool

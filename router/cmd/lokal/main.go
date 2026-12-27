@@ -189,18 +189,37 @@ func printLeg(feed *gtfs.Feed, leg raptor.Leg) {
 			leg.DepartAt)
 	default:
 		t := feed.Trips[leg.Trip]
-		extra := t.ServiceClass
+		// A metro trip has no train number and no meaningful service class,
+		// so the verb carries the mode and the brackets hold only the fields
+		// that actually have a value. Printing "[Cuffe Parade, metro]" after
+		// the word "metro", or "[Churchgate, ]" for an empty class, states
+		// nothing and reads like a bug.
+		verb := "train"
+		var tags []string
+		if t.Mode == "metro" {
+			verb = "metro"
+		} else if t.ServiceClass != "" {
+			tags = append(tags, t.ServiceClass)
+		}
 		if t.IsAC {
-			extra += ", AC"
+			tags = append(tags, "AC")
 		}
 		if t.LongDistance {
-			extra += ", long-distance"
+			tags = append(tags, "long-distance")
 		}
-		fmt.Printf("    train %s  %s %s -> %s %s  [%s %s, %s]\n",
+		label := t.Headsign
+		if t.TrainNumber != "" {
+			label = t.TrainNumber + " " + label
+		}
+		if len(tags) > 0 {
+			label += ", " + strings.Join(tags, ", ")
+		}
+		fmt.Printf("    %-5s %s  %s %s -> %s %s  [%s]\n",
+			verb,
 			durStr(leg.ArriveAt-leg.DepartAt),
 			feed.StopIDs[leg.From], leg.DepartAt,
 			feed.StopIDs[leg.To], leg.ArriveAt,
-			t.TrainNumber, t.Headsign, extra)
+			label)
 		if len(leg.Intermediate) > 0 {
 			names := make([]string, 0, len(leg.Intermediate))
 			for _, p := range leg.Intermediate {

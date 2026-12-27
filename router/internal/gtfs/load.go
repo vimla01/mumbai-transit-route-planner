@@ -105,6 +105,7 @@ type rawTrip struct {
 	headsign     string
 	serviceID    string
 	serviceClass string
+	mode         string
 	trainNumber  string
 	isAC         bool
 	longDistance bool
@@ -181,6 +182,7 @@ func Load(dir string, log *slog.Logger) (*Feed, Stats, error) {
 			headsign:     tripsTbl.get(row, "trip_headsign"),
 			serviceID:    tripsTbl.get(row, "service_id"),
 			serviceClass: tripsTbl.get(row, "lokal_service_class"),
+			mode:         tripsTbl.get(row, "lokal_mode"),
 			trainNumber:  tripsTbl.get(row, "lokal_train_number"),
 			isAC:         tripsTbl.get(row, "lokal_is_ac") == "1",
 			longDistance: tripsTbl.get(row, "lokal_is_long_distance") == "1",
@@ -322,6 +324,7 @@ func Load(dir string, log *slog.Logger) (*Feed, Stats, error) {
 					Days:         serviceDays[rt.serviceID],
 					TimesStart:   int32(len(f.Arrivals)),
 					ServiceClass: rt.serviceClass,
+					Mode:         rt.mode,
 					TrainNumber:  rt.trainNumber,
 					IsAC:         rt.isAC,
 					LongDistance: rt.longDistance,

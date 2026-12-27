@@ -55,40 +55,23 @@ def _resolve_line(
     pool: list[N.OsmStation],
     aliases: dict[str, str],
     manual: dict[str, tuple[float, float]],
-) -> tuple[dict[str, N.OsmStation | tuple[float, float]], list[str], dict[str, list[str]]]:
-    """Match one line's stations against the subway pool.
+):
+    """Match one line's stations. Thin wrapper over the matcher the BUILD uses.
 
-    Returns (resolved, unmatched, ambiguous). Nothing is guessed: a name that
-    maps to two OSM nodes is reported as ambiguous rather than resolved to
-    whichever came first.
+    It exists so this module's callers keep their shape; the resolution
+    itself must not be a second implementation, or the report could pass
+    while the build failed.
     """
-    by_key: dict[str, list[N.OsmStation]] = {}
-    for o in pool:
-        by_key.setdefault(N.normalise_metro(o.name), []).append(o)
-
-    resolved: dict[str, N.OsmStation | tuple[float, float]] = {}
-    unmatched: list[str] = []
-    ambiguous: dict[str, list[str]] = {}
-
-    for name in stations:
-        if name in manual:
-            resolved[name] = manual[name]
-            continue
-        # load_aliases() keys on normalise(), so look up with the same key --
-        # the raw name misses anything with punctuation, e.g. CHAKALA(JB NAGAR).
-        key = N.normalise_metro(aliases.get(N.normalise(name), name))
-        cands = by_key.get(key, [])
-        if len(cands) == 1:
-            resolved[name] = cands[0]
-        elif len(cands) > 1:
-            ambiguous[name] = [f"{c.name} @ {c.lat:.5f},{c.lon:.5f}" for c in cands]
-        else:
-            unmatched.append(name)
+    resolved, unmatched, ambiguous = N.match_metro_stations(
+        stations, pool, aliases, manual)
     return resolved, unmatched, ambiguous
 
 
-def _pos(v: N.OsmStation | tuple[float, float]) -> tuple[float, float]:
-    return v.pos if isinstance(v, N.OsmStation) else v
+def _pos(v) -> tuple[float, float]:
+    """Position of a MatchResult, an OsmStation, or a bare (lat, lon)."""
+    if isinstance(v, tuple):
+        return v
+    return (v.lat, v.lon)
 
 
 def _similarity(a: str, b: str) -> float:
@@ -155,8 +138,7 @@ def run(zip_path: Path, osm_path: Path, out: "object" = sys.stdout) -> int:
     p = lambda *a: print(*a, file=out)  # noqa: E731
 
     osm = N.load_osm_stations(osm_path)
-    pool = N.subway_stations(osm)
-    pool, collapsed = N.collapse_duplicate_nodes(pool)
+    pool, collapsed = N.collapse_duplicate_nodes(N.subway_stations(osm))
     aliases = N.load_aliases(scope="metro")
     manual = N.load_manual_coords()
 
@@ -173,8 +155,8 @@ def run(zip_path: Path, osm_path: Path, out: "object" = sys.stdout) -> int:
         p(f"\nsource version: {mumbaidb.read_version(zf) or 'unknown'}")
         for code, label in mumbaidb.METRO_LINES.items():
             ld = mumbaidb.decode_line(zf, code)
-            resolved, unmatched, ambiguous = _resolve_line(
-                ld.stations, pool, aliases, manual)
+            resolved, unmatched, ambiguous = N.match_metro_stations(
+                ld.stations, osm, aliases, manual)
 
             p(f"\n{'=' * 72}\n{label}  [{code}]  "
               f"{len(ld.stations)} stations, {len(ld.trains)} trains")

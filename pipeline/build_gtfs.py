@@ -41,7 +41,7 @@ from .build_footpaths import load_footpaths
 from .clean.notes import DAY_NAMES, service_id_for
 from .clean.trips import Trip, build_line_trips, join_through_services, validate_trips
 from .fetch import download, sources
-from .mumbaidb import SUBURBAN_LINES, decode_all, read_station_coordinates
+from .mumbaidb import METRO_LINES, SUBURBAN_LINES, decode_all, read_station_coordinates
 from .report import RunReport
 
 log = logging.getLogger("lokal.pipeline.build")
@@ -53,6 +53,42 @@ AGENCY_ID = "IR-MUMBAI-SUBURBAN"
 #: not much of a published artifact.
 FEED_URL = "https://github.com/vimla01/mumbai-transit-route-planner"
 ROUTE_TYPE_RAIL = 2
+#: GTFS route_type for metro/subway. Metro is NOT rail here: a router that
+#: treats them alike would offer a 3-minute metro headway and a 20-minute
+#: local as the same kind of wait, and a UI could not colour them apart.
+ROUTE_TYPE_SUBWAY = 1
+
+#: Metro runs under different operators from the suburban railway, so it gets
+#: its own agency rather than being filed under Indian Railways.
+#:
+#: The name is deliberately generic. Lines 1, 3 and 7/2A are run by different
+#: companies, and this project does not assert corporate detail it has not
+#: verified against a primary source. agency_url points at this repository for
+#: the same reason: it is the honest contact for an unofficial feed, and
+#: naming an operator's website would imply an endorsement that does not exist.
+METRO_AGENCY_ID = "MUMBAI-METRO"
+
+#: Metro station keys are namespaced, because a station NAME is not a station.
+#:
+#: "ANDHERI" is a Western line station and ALSO a Metro Line 1 station, 776 m
+#: apart, and "GHATKOPAR" likewise. Keying stops on the bare name would merge
+#: each pair into one stop with one coordinate -- the router would then let a
+#: passenger step off a local and onto a metro with no walk at all, which is
+#: wrong by about four minutes on every journey that does it.
+#:
+#: The prefix is internal. It never reaches the feed: stop_id becomes
+#: METRO_ANDHERI and stop_name stays "Andheri", which is what the station is
+#: actually called. Two stops may share a name in GTFS; they may not share an
+#: id.
+#:
+#: It also does the opposite job where that is right. Line 1 and Line 3 both
+#: call at MAROL NAKA and both get the same key, so they share one stop and
+#: interchange there -- which is correct, because OSM maps it as one station
+#: (see docs/DATA_SOURCES.md 10.6).
+METRO_KEY_PREFIX = "M:"
+
+#: Short route badges. GTFS wants these short and consistent-case.
+METRO_ROUTE_CODE = {"MM1WD": "M1", "MM3WD": "M3", "MMAD": "M7-2A"}
 
 #: Compact codes for route_short_name. GTFS wants a short, consistent-case
 #: badge; the readable description goes in route_long_name.
@@ -79,6 +115,37 @@ def gtfs_time(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
 
 
+def metro_key(station_name: str) -> str:
+    """Namespace a metro station so it cannot collide with a suburban one.
+
+    >>> metro_key("ANDHERI")
+    'M:ANDHERI'
+    """
+    return METRO_KEY_PREFIX + station_name
+
+
+def is_metro_station(key: str) -> bool:
+    """Whether a station key belongs to the metro namespace.
+
+    >>> is_metro_station("M:ANDHERI")
+    True
+    >>> is_metro_station("ANDHERI")
+    False
+    """
+    return key.startswith(METRO_KEY_PREFIX)
+
+
+def bare_station_name(key: str) -> str:
+    """The station's own name, with any namespace removed.
+
+    >>> bare_station_name("M:ANDHERI")
+    'ANDHERI'
+    >>> bare_station_name("ANDHERI")
+    'ANDHERI'
+    """
+    return key[len(METRO_KEY_PREFIX):] if is_metro_station(key) else key
+
+
 def stop_id_for(station_name: str) -> str:
     """Stable, readable stop_id. Readability matters: these ids show up in
     router logs and in every debugging session.
@@ -87,8 +154,16 @@ def stop_id_for(station_name: str) -> str:
     'MAHIM_JN'
     >>> stop_id_for("SEAWOOD DARAVE KARAVE")
     'SEAWOOD_DARAVE_KARAVE'
+
+    A metro station keeps its name but gets its own id, so the Metro Line 1
+    Andheri and the Western line Andheri are two stops:
+
+    >>> stop_id_for("M:ANDHERI")
+    'METRO_ANDHERI'
     """
-    return re.sub(r"[^A-Z0-9]+", "_", station_name.upper()).strip("_")
+    prefix = "METRO_" if is_metro_station(station_name) else ""
+    bare = bare_station_name(station_name)
+    return prefix + re.sub(r"[^A-Z0-9]+", "_", bare.upper()).strip("_")
 
 
 def load_transfer_minutes(path: Path) -> dict[str, int]:
@@ -115,6 +190,43 @@ def _write(path: Path, header: list[str], rows: list[dict]) -> int:
     return len(rows)
 
 
+def metro_stops_linked_to_suburban(
+    transfer_rows: list[dict],
+    metro_stop_ids: set[str],
+    suburban_stop_ids: set[str],
+) -> set[str]:
+    """Metro stops a passenger can walk to or from the suburban network.
+
+    Same-stop rows (transfer_type 2 against itself) are a minimum change
+    time, not a walk, so they connect nothing.
+    """
+    linked: set[str] = set()
+    for row in transfer_rows:
+        a, b = row["from_stop_id"], row["to_stop_id"]
+        if a == b:
+            continue
+        if a in metro_stop_ids and b in suburban_stop_ids:
+            linked.add(a)
+        elif b in metro_stop_ids and a in suburban_stop_ids:
+            linked.add(b)
+    return linked
+
+
+def _namespace_metro_stations(trip: Trip) -> Trip:
+    """Move one metro trip's station references into the metro namespace.
+
+    Done here rather than in the decoder because the decoder's job is to
+    report what the source says, and the source says "ANDHERI". Which ANDHERI
+    that is depends on the line it was read from, which only the builder
+    knows.
+    """
+    for st in trip.stops:
+        st.station = metro_key(st.station)
+    trip.origin = metro_key(trip.origin)
+    trip.destination = metro_key(trip.destination)
+    return trip
+
+
 def _route_id(trip: Trip) -> str:
     """GTFS route for a trip: line x service class.
 
@@ -124,6 +236,12 @@ def _route_id(trip: Trip) -> str:
     router can filter on `lokal_is_suburban` in Phase 3, and no data is lost
     in the meantime.
     """
+    # Metro gets ONE route per line. Splitting by service class would be
+    # meaningless there -- every metro train calls at every station, so the
+    # class is always the default "slow" and the split would produce one
+    # route anyway, named misleadingly.
+    if trip.line_code in METRO_LINES:
+        return f"{trip.line_code}-METRO"
     if trip.attrs.is_long_distance:
         return f"{trip.line_code}-LONG_DISTANCE"
     return f"{trip.line_code}-{trip.attrs.service_class.upper()}"
@@ -161,8 +279,9 @@ def build(
     database with no network access. `footpaths_path` likewise: a feed must be
     merged with the footpaths derived for ITS OWN stops, never with whatever
     happens to be in the default location. `lines` restricts which lines to decode,
-    which the tests use too -- by default every line in SUBURBAN_LINES must be
-    present, and a missing one is a hard failure rather than a quiet omission.
+    which the tests use too -- by default every line in SUBURBAN_LINES and
+    METRO_LINES must be present, and a missing one is a hard failure rather
+    than a quiet omission.
     """
     report = RunReport()
 
@@ -171,7 +290,11 @@ def build(
     osm_path = osm_path or download.fetch_osm_stations(force=force)
 
     # ---- decode --------------------------------------------------------
-    decoded, version = decode_all(zip_path, report, lines)
+    # By default every suburban AND metro line must be present; a missing one
+    # is a hard failure rather than a quiet omission. Tests override `lines`
+    # to run against a small synthetic database.
+    decoded, version = decode_all(
+        zip_path, report, lines or [*SUBURBAN_LINES, *METRO_LINES])
     import zipfile
 
     with zipfile.ZipFile(zip_path) as zf:
@@ -182,6 +305,8 @@ def build(
     all_trips: list[Trip] = []
     for code, line in decoded.items():
         trips = build_line_trips(line, report)
+        if code in METRO_LINES:
+            trips = [_namespace_metro_stations(t) for t in trips]
         report.count("trips", f"{code}_trips_before_join", len(trips))
         all_trips.extend(trips)
     report.count("trips", "trips_before_join", len(all_trips))
@@ -223,9 +348,40 @@ def build(
     osm_stations = names_mod.load_osm_stations(osm_path)
     aliases = names_mod.load_aliases()
     manual = names_mod.load_manual_coords()
+
+    # The two networks are matched by different means, because the evidence
+    # available differs: suburban results are checked against Mobond's own
+    # coordinate for the station, and metro has no such table (see
+    # docs/DATA_SOURCES.md 10.5). Splitting here keeps each check honest
+    # rather than loosening the suburban one to accommodate metro.
+    suburban_names = sorted(n for n in served if not is_metro_station(n))
+    metro_names = sorted(n for n in served if is_metro_station(n))
+
     resolved, unresolved = names_mod.match_stations(
-        sorted(served), osm_stations, reference_coords, aliases, manual, report
+        suburban_names, osm_stations, reference_coords, aliases, manual, report
     )
+
+    if metro_names:
+        metro_resolved, metro_unresolved, metro_ambiguous = (
+            names_mod.match_metro_stations(
+                [bare_station_name(n) for n in metro_names],
+                osm_stations,
+                names_mod.load_aliases(scope="metro"),
+                manual,
+            )
+        )
+        # Put the namespace back on, so every downstream writer sees one
+        # dictionary keyed the same way as `served`.
+        for bare, m in metro_resolved.items():
+            resolved[metro_key(bare)] = m
+        unresolved.extend(metro_key(n) for n in metro_unresolved)
+        for name, cands in metro_ambiguous.items():
+            report.error(
+                "match", "metro_station_is_ambiguous",
+                f"{name} matches {len(cands)} subway nodes: {cands}",
+            )
+            unresolved.append(metro_key(name))
+        report.count("match", "metro_stations_resolved", len(metro_resolved))
 
     if unresolved:
         for name in unresolved:
@@ -247,6 +403,12 @@ def build(
     # Cross-check OSM geometry against the source's own coordinates. This is
     # what keeps a wrong alias from quietly relocating a station.
     for name, m in resolved.items():
+        if is_metro_station(name):
+            # Expected and already explained: there is no reference
+            # coordinate for metro, which is why the match was restricted to
+            # subway-tagged nodes instead. Warning per station would bury the
+            # suburban warnings that do mean something.
+            continue
         d = m.distance_from_reference_m
         if d is None:
             report.warn("match", "no_reference_coordinate", name)
@@ -274,18 +436,30 @@ def build(
     # ---- write ---------------------------------------------------------
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    _write(
-        out_dir / "agency.txt",
-        ["agency_id", "agency_name", "agency_url", "agency_timezone", "agency_lang"],
-        [
+    agency_rows = [
+        {
+            "agency_id": AGENCY_ID,
+            "agency_name": "Mumbai Suburban Railway (unofficial feed)",
+            "agency_url": "https://indianrailways.gov.in/",
+            "agency_timezone": "Asia/Kolkata",
+            "agency_lang": "en",
+        }
+    ]
+    if any(t.line_code in METRO_LINES for t in all_trips):
+        agency_rows.append(
             {
-                "agency_id": AGENCY_ID,
-                "agency_name": "Mumbai Suburban Railway (unofficial feed)",
-                "agency_url": "https://indianrailways.gov.in/",
+                "agency_id": METRO_AGENCY_ID,
+                "agency_name": "Mumbai Metro (unofficial feed)",
+                # This repository, not an operator's site: see METRO_AGENCY_ID.
+                "agency_url": FEED_URL,
                 "agency_timezone": "Asia/Kolkata",
                 "agency_lang": "en",
             }
-        ],
+        )
+    _write(
+        out_dir / "agency.txt",
+        ["agency_id", "agency_name", "agency_url", "agency_timezone", "agency_lang"],
+        agency_rows,
     )
 
     stop_rows = []
@@ -294,13 +468,17 @@ def build(
         stop_rows.append(
             {
                 "stop_id": stop_id_for(name),
-                "stop_name": name.title(),
+                # The station's real name. Two stops may share a name in GTFS
+                # -- there genuinely are two stations called Andheri -- and
+                # they are told apart by stop_id, not by a decorated name.
+                "stop_name": bare_station_name(name).title(),
                 "stop_lat": f"{m.lat:.6f}",
                 "stop_lon": f"{m.lon:.6f}",
                 "location_type": 0,
                 "timezone": "Asia/Kolkata",
                 # extensions, useful to the router and to debugging
-                "lokal_source_name": name,
+                "lokal_source_name": bare_station_name(name),
+                "lokal_mode": "metro" if is_metro_station(name) else "suburban",
                 "lokal_coord_source": m.source,
                 "lokal_osm_name": m.osm_name,
                 "lokal_lines": "|".join(sorted(lines_by_station.get(name, ()))),
@@ -310,7 +488,7 @@ def build(
         out_dir / "stops.txt",
         [
             "stop_id", "stop_name", "stop_lat", "stop_lon", "location_type",
-            "timezone", "lokal_source_name", "lokal_coord_source",
+            "timezone", "lokal_source_name", "lokal_mode", "lokal_coord_source",
             "lokal_osm_name", "lokal_lines",
         ],
         stop_rows,
@@ -321,6 +499,22 @@ def build(
     used_routes: dict[str, dict] = {}
     for t in all_trips:
         rid = _route_id(t)
+        if t.line_code in METRO_LINES:
+            used_routes.setdefault(
+                rid,
+                {
+                    "route_id": rid,
+                    "agency_id": METRO_AGENCY_ID,
+                    "route_short_name": METRO_ROUTE_CODE.get(t.line_code, t.line_code),
+                    "route_long_name": METRO_LINES[t.line_code],
+                    "route_type": ROUTE_TYPE_SUBWAY,
+                    # Metro is not the suburban railway, so this is 0. The
+                    # router uses the flag to separate the two networks, not
+                    # to judge either.
+                    "lokal_is_suburban": 0,
+                },
+            )
+            continue
         label = "long-distance" if t.attrs.is_long_distance else t.attrs.service_class.replace("_", "-")
         used_routes.setdefault(
             rid,
@@ -387,10 +581,15 @@ def build(
                 "route_id": rid,
                 "service_id": _service_id(t),
                 "trip_id": t.trip_id,
-                "trip_headsign": t.destination.title(),
+                "trip_headsign": bare_station_name(t.destination).title(),
                 "direction_id": direction,
                 # extensions the router and UI use
                 "lokal_train_number": t.train_number,
+                # Which network this trip belongs to. The router shows it
+                # rather than inferring it: a metro trip has no train number
+                # and its service class is always the default "slow", so
+                # without this a metro leg would read "train  , slow".
+                "lokal_mode": "metro" if t.line_code in METRO_LINES else "suburban",
                 "lokal_service_class": t.attrs.service_class,
                 "lokal_is_ac": int(t.attrs.is_ac),
                 "lokal_is_ladies_special": int(t.attrs.is_ladies_special),
@@ -424,7 +623,7 @@ def build(
     n = _write(
         out_dir / "trips.txt",
         ["route_id", "service_id", "trip_id", "trip_headsign", "direction_id",
-         "lokal_train_number", "lokal_service_class", "lokal_is_ac",
+         "lokal_train_number", "lokal_mode", "lokal_service_class", "lokal_is_ac",
          "lokal_is_ladies_special", "lokal_car_count", "lokal_holiday_sensitive",
          "lokal_through_running", "lokal_is_long_distance", "lokal_runs_days",
          "lokal_lines", "lokal_pattern_raw", "lokal_note_raw"],
@@ -501,6 +700,36 @@ def build(
             }
         )
     report.count("write", "transfers_footpath", len(footpaths))
+
+    # A mode nothing walks to is a mode nobody can reach.
+    #
+    # WHY THIS IS A HARD ERROR AND NOT A WARNING
+    # Metro stops with no footpath to the suburban network make a feed that
+    # still routes: metro-to-metro works, local-to-local works, every test
+    # passes, and the stop count looks right. What it cannot do is the only
+    # reason to add metro at all -- take a local to Andheri and change onto
+    # Line 1. The two Andheris are 258 m apart and nothing connects them.
+    #
+    # That failure is invisible unless you go looking, so the build goes
+    # looking. The fix is to re-derive footpaths over the NEW stop list:
+    #     make walkgraph && make footpaths && make gtfs
+    metro_stop_ids = {
+        stop_id_for(n) for n in resolved if is_metro_station(n)}
+    if metro_stop_ids:
+        suburban_stop_ids = {
+            stop_id_for(n) for n in resolved if not is_metro_station(n)}
+        linked = metro_stops_linked_to_suburban(
+            tr_rows, metro_stop_ids, suburban_stop_ids)
+        report.count("write", "metro_stops_linked_to_suburban", len(linked))
+        if not linked:
+            report.error(
+                "write",
+                "metro_network_is_isolated",
+                f"none of the {len(metro_stop_ids)} metro stops has a walking "
+                "transfer to the suburban network, so no journey can change "
+                "between them. Re-derive footpaths over the new stop list: "
+                "`make walkgraph && make footpaths && make gtfs`",
+            )
 
     n = _write(
         out_dir / "transfers.txt",

@@ -291,14 +291,17 @@ func TestLoadRealFeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("stats: %+v", st)
-	if st.Stops != 123 {
-		t.Errorf("stops = %d, want 123", st.Stops)
+	// 123 suburban stops + 68 metro. Metro contributes 69 station slots
+	// across its three lines, but Marol Naka is on Lines 1 and 3 and is one
+	// station.
+	if st.Stops != 191 {
+		t.Errorf("stops = %d, want 191", st.Stops)
 	}
-	if st.Trips != 3141 {
-		t.Errorf("trips = %d, want 3141", st.Trips)
+	if st.Trips != 3954 {
+		t.Errorf("trips = %d, want 3954", st.Trips)
 	}
-	if st.StopTimes != 53095 {
-		t.Errorf("stop_times = %d, want 53095", st.StopTimes)
+	if st.StopTimes != 71110 {
+		t.Errorf("stop_times = %d, want 71110", st.StopTimes)
 	}
 	// The whole point of regrouping: many more RAPTOR routes than GTFS routes.
 	if st.RaptorRoutes <= st.GTFSRoutes {

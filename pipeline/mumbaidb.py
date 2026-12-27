@@ -323,7 +323,7 @@ def decode_line(zf: zipfile.ZipFile, code: str, report=None) -> LineData:
             )
     return LineData(
         code=code,
-        name=SUBURBAN_LINES.get(code, code),
+        name=SUBURBAN_LINES.get(code) or METRO_LINES.get(code) or code,
         stations=stations,
         trains=trains,
         stops=stops,
@@ -362,13 +362,17 @@ def read_station_coordinates(zf: zipfile.ZipFile) -> dict[str, tuple[float, floa
 
 
 def decode_all(zip_path: Path, report=None, lines: list[str] | None = None) -> tuple[dict[str, LineData], str]:
-    """Decode every suburban line. Returns ({line_code: LineData}, source_version)."""
+    """Decode the requested lines. Returns ({line_code: LineData}, source_version).
+
+    `lines` defaults to the suburban set for backwards compatibility; the
+    builder passes suburban + metro explicitly.
+    """
     with zipfile.ZipFile(zip_path) as zf:
         version = read_version(zf)
         if report:
             report.source_version = version
         out: dict[str, LineData] = {}
-        for code in lines or SUBURBAN_LINES:
+        for code in lines or SUBURBAN_LINES:  # callers pass metro lines explicitly
             ld = decode_line(zf, code, report)
             out[code] = ld
             if report:

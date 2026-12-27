@@ -27,7 +27,7 @@ type Builder struct {
 	stops     []string // "id,name,lat,lon"
 	calendar  []string // "service_id,mon..sun"
 	routes    map[string]bool
-	trips     []string // "route_id,service_id,trip_id,headsign,class"
+	trips     []string // "route_id,service_id,trip_id,headsign,class,mode"
 	stopTimes []string // "trip_id,arr,dep,stop_id,seq"
 	transfers []string // "from,to,type,seconds"
 	walkNodes []walkNode
@@ -100,8 +100,21 @@ func At(stop, clock string) Call { return Call{Stop: stop, Time: clock} }
 // Trip adds a trip on the given route and service, calling at each stop in
 // turn. Times accept "HH:MM" or "HH:MM:SS", and hours past 23 are allowed.
 func (b *Builder) Trip(routeID, serviceID, tripID string, calls ...Call) *Builder {
+	return b.trip(routeID, serviceID, tripID, "suburban", calls)
+}
+
+// MetroTrip adds a trip whose lokal_mode is "metro". Real metro trips carry no
+// train number and no meaningful service class, so a consumer that infers the
+// mode from those fields gets it wrong; this lets a test build that shape
+// without needing the real Mumbai feed.
+func (b *Builder) MetroTrip(routeID, serviceID, tripID string, calls ...Call) *Builder {
+	return b.trip(routeID, serviceID, tripID, "metro", calls)
+}
+
+func (b *Builder) trip(routeID, serviceID, tripID, mode string, calls []Call) *Builder {
 	b.routes[routeID] = true
-	b.trips = append(b.trips, fmt.Sprintf("%s,%s,%s,%s,slow", routeID, serviceID, tripID, lastStop(calls)))
+	b.trips = append(b.trips, fmt.Sprintf("%s,%s,%s,%s,slow,%s",
+		routeID, serviceID, tripID, lastStop(calls), mode))
 	for i, c := range calls {
 		t := normaliseClock(c.Time)
 		b.stopTimes = append(b.stopTimes, fmt.Sprintf("%s,%s,%s,%s,%d", tripID, t, t, c.Stop, i+1))
@@ -123,7 +136,7 @@ func (b *Builder) Write(t *testing.T) string {
 		"calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday\n" +
 			strings.Join(b.calendar, "\n") + "\n",
 		"routes.txt": "route_id,route_type\n" + joinSuffix(routeIDs, ",2") + "\n",
-		"trips.txt": "route_id,service_id,trip_id,trip_headsign,lokal_service_class\n" +
+		"trips.txt": "route_id,service_id,trip_id,trip_headsign,lokal_service_class,lokal_mode\n" +
 			strings.Join(b.trips, "\n") + "\n",
 		"stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
 			strings.Join(b.stopTimes, "\n") + "\n",

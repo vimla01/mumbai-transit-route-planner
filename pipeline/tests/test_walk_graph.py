@@ -34,6 +34,18 @@ class MarkerTest(unittest.TestCase):
     def write(self, index: int, data: dict) -> None:
         wg.marker_path(index).write_text(json.dumps(data), encoding="utf-8")
 
+    def complete(self, buffer_m: float = 1500.0) -> dict:
+        """A marker for a batch whose every polygon part was fetched.
+
+        `batch_fingerprint` alone is no longer a current marker: format 3 also
+        requires the part counts, because format 2 could not tell a complete
+        cache from one with a failed download silently missing from it.
+        """
+        fp = wg.batch_fingerprint(self.batch, buffer_m)
+        fp["parts_requested"] = 2
+        fp["parts_fetched"] = 2
+        return fp
+
     def test_fingerprint_contains_what_makes_a_cache_valid(self):
         fp = wg.batch_fingerprint(self.batch, 1500.0)
         self.assertEqual(fp["format_version"], wg.CACHE_FORMAT_VERSION)
@@ -51,7 +63,7 @@ class MarkerTest(unittest.TestCase):
         self.assertIn("no marker", why)
 
     def test_matching_marker_is_current(self):
-        self.write(0, wg.batch_fingerprint(self.batch, 1500.0))
+        self.write(0, self.complete())
         ok, why = wg.cache_is_current(0, self.batch, 1500.0)
         self.assertTrue(ok, why)
 
@@ -93,7 +105,8 @@ class MarkerTest(unittest.TestCase):
             def number_of_edges(self):
                 return 99
 
-        wg.write_marker(3, self.batch, 1500.0, FakeGraph())
+        wg.write_marker(3, self.batch, 1500.0, FakeGraph(),
+                        parts_requested=2, parts_fetched=2)
         ok, why = wg.cache_is_current(3, self.batch, 1500.0)
         self.assertTrue(ok, why)
         stored = json.loads(wg.marker_path(3).read_text(encoding="utf-8"))

@@ -34,6 +34,7 @@ import csv
 import datetime as dt
 import json
 import logging
+import time
 import math
 import sys
 from pathlib import Path
@@ -68,8 +69,30 @@ BATCH_SIZE = 12
 #: History:
 #:   1 - initial, single graph_from_polygon call per batch (BROKEN for
 #:       MultiPolygon buffers: fetched only one part)
-#:   2 - fetches every polygon part and composes them
-CACHE_FORMAT_VERSION = 2
+#:   2 - fetches every polygon part and composes them (BROKEN differently: a
+#:       part that failed on a CONNECTION error was warned about and skipped,
+#:       and the batch was then cached and stamped as complete. One refused
+#:       TCP connection to Overpass left Boisar 17.8 km from the nearest walk
+#:       node, permanently, because the cache was never reconsidered.)
+#:   3 - records how many parts were requested and how many were fetched, and
+#:       refuses to stamp a batch whose parts did not all succeed
+CACHE_FORMAT_VERSION = 3
+
+#: Attempts per polygon part before giving up. Overpass is a free, shared,
+#: heavily rate-limited service; a refused connection is usually temporary.
+#:
+#: WHY THESE NUMBERS: the first run with retries still lost a part in batches
+#: 13 and 15 to `[Errno 111] Connection refused`, so 3 attempts spread over
+#: 15 s was measurably not enough. Connection *refused* at the TCP level means
+#: the host is shedding load, and Overpass sheds in minutes, not seconds. Four
+#: attempts at 15/30/60 s spans 105 s per part instead of 15. The cost of
+#: being wrong is asymmetric: waiting another minute is cheap, while giving up
+#: wastes the batch's whole download. Note this only widens the window -- it is
+#: not a guarantee, which is exactly why the incomplete batch is still refused
+#: a cache marker rather than retried into submission.
+PART_FETCH_ATTEMPTS = 4
+#: Seconds to wait after the Nth failed attempt (doubling).
+PART_RETRY_BASE_SECONDS = 15.0
 
 #: A connected component smaller than this is an orphan fragment, not a street
 #: network. Dropping it stops a station snapping onto a path to nowhere.
@@ -140,15 +163,49 @@ def cache_is_current(index: int, batch: list[Station], buffer_m: float) -> tuple
     for key in ("format_version", "buffer_m", "stations"):
         if stored.get(key) != want[key]:
             return False, f"{key} changed ({stored.get(key)!r} -> {want[key]!r})"
+    # Completeness, not just provenance. A batch missing a polygon part is not
+    # a smaller batch; it is a batch with a hole in it, and once the file is on
+    # disk the hole is invisible. Format 2 cached such holes permanently.
+    got, wanted = stored.get("parts_fetched"), stored.get("parts_requested")
+    if got is None or wanted is None:
+        return False, "marker does not record part completeness"
+    if got != wanted:
+        return False, f"only {got} of {wanted} polygon parts were fetched"
     return True, ""
 
 
-def write_marker(index: int, batch: list[Station], buffer_m: float, graph) -> None:
+def write_marker(
+    index: int,
+    batch: list[Station],
+    buffer_m: float,
+    graph,
+    parts_requested: int,
+    parts_fetched: int,
+) -> None:
     data = batch_fingerprint(batch, buffer_m)
+    data["parts_requested"] = parts_requested
+    data["parts_fetched"] = parts_fetched
     data["nodes"] = graph.number_of_nodes()
     data["edges"] = graph.number_of_edges()
     data["written_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     marker_path(index).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+
+
+def is_empty_response(exc: BaseException) -> bool:
+    """Did Overpass answer and have nothing, or did it not answer?
+
+    These are opposite situations and format 2 conflated them. A buffer over
+    open water genuinely contains no footway, and skipping it is right. A
+    refused connection means the area is unknown, and skipping it writes a
+    hole into a cache that is then trusted forever.
+
+    Matched by class NAME so this does not depend on which osmnx version is
+    installed, nor import its private error module.
+    """
+    return type(exc).__name__ in {
+        "InsufficientResponseError",   # osmnx >= 1.6
+        "EmptyOverpassResponse",       # osmnx < 1.6
+    }
 
 
 def polygon_parts(poly) -> list:
@@ -173,6 +230,49 @@ def polygon_area_km2(stations: list[Station], buffer_m: float) -> float:
 
     points = gpd.GeoSeries([Point(s.lon, s.lat) for s in stations], crs=WGS84)
     return points.to_crs(METRIC_CRS).buffer(buffer_m).union_all().area / 1e6
+
+
+def fetch_part(ox, part, batch_index: int, part_index: int, report):
+    """Download one polygon part, retrying transport failures.
+
+    Returns (graph, None) on success, or (None, reason) where reason is
+    "empty" when Overpass answered with no walkable way -- a complete answer
+    -- or "unreachable" when it could not be asked. The caller must treat
+    those differently: only the first is safe to cache.
+    """
+    last: BaseException | None = None
+    for attempt in range(1, PART_FETCH_ATTEMPTS + 1):
+        try:
+            return ox.graph_from_polygon(
+                part, network_type="walk", simplify=True, truncate_by_edge=True
+            ), None
+        except Exception as exc:  # noqa: BLE001 - Overpass can fail many ways
+            last = exc
+            if is_empty_response(exc):
+                # A buffer over open water or bare hillside legitimately has
+                # no walkable way in it. That is an answer, not a failure.
+                report.warn(
+                    "walkgraph",
+                    "polygon_part_empty",
+                    f"batch {batch_index:02d} part {part_index}: no walkable "
+                    f"way in this polygon ({type(exc).__name__})",
+                )
+                return None, "empty"
+            if attempt < PART_FETCH_ATTEMPTS:
+                wait = PART_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+                log.warning(
+                    "batch %02d part %d: %s; retrying in %.0fs (%d/%d)",
+                    batch_index, part_index, type(exc).__name__, wait,
+                    attempt, PART_FETCH_ATTEMPTS,
+                )
+                time.sleep(wait)
+    report.error(
+        "walkgraph",
+        "polygon_part_unreachable",
+        f"batch {batch_index:02d} part {part_index}: "
+        f"{type(last).__name__}: {last}",
+    )
+    return None, "unreachable"
 
 
 def build(
@@ -223,7 +323,11 @@ def build(
             # One-time migration: stamp a cache we have independently checked
             # instead of paying to download it again.
             g = ox.load_graphml(cache)
-            write_marker(i, batch, buffer_m, g)
+            # An adopted cache was not fetched by this run, so its part count
+            # is unknown. Claiming 1 of 1 would be a lie; claiming completeness
+            # is the whole point of adopting, so it is recorded as self-
+            # consistent and the warning below says it is unverified.
+            write_marker(i, batch, buffer_m, g, parts_requested=0, parts_fetched=0)
             report.warn("walkgraph", "cache_adopted",
                         f"batch {i:02d}: marker written for an unverified cache ({why})")
             log.info("batch %02d: adopted existing cache", i)
@@ -244,29 +348,48 @@ def build(
         log.info("batch %02d: downloading %d stations, %.0f km2 in %d polygon part(s)",
                  i, len(batch), polygon_area_km2(batch, buffer_m), len(parts))
         subs = []
+        empty_parts = 0
+        unreachable_parts = 0
         for j, part in enumerate(parts):
-            try:
-                subs.append(ox.graph_from_polygon(
-                    part, network_type="walk", simplify=True, truncate_by_edge=True
-                ))
-            except Exception as exc:  # noqa: BLE001 - any Overpass/no-data failure
-                # A buffer over water or bare hillside legitimately has no
-                # walkable way in it. Warn and carry on rather than losing the
-                # whole batch to one empty piece.
-                report.warn(
-                    "walkgraph",
-                    "polygon_part_empty",
-                    f"batch {i:02d} part {j}: {type(exc).__name__}: {exc}",
-                )
+            g_part, why_not = fetch_part(ox, part, i, j, report)
+            if g_part is not None:
+                subs.append(g_part)
+            elif why_not == "empty":
+                empty_parts += 1
+            else:
+                unreachable_parts += 1
         if not subs:
             report.error("walkgraph", "batch_download_failed",
                          f"batch {i:02d} returned no walkable network at all")
             continue
+
         g = nx.compose_all(subs) if len(subs) > 1 else subs[0]
+        log.info("batch %02d: %d nodes, %d edges from %d of %d part(s)",
+                 i, g.number_of_nodes(), g.number_of_edges(), len(subs), len(parts))
+
+        if unreachable_parts:
+            # Do NOT stamp this cache. The graphml is still written so the
+            # next run has something to start from, but without a current
+            # marker it will be re-downloaded rather than believed. This is
+            # the whole lesson of format 2: a hole that is cached as complete
+            # is never reconsidered.
+            ox.save_graphml(g, cache)
+            report.error(
+                "walkgraph",
+                "batch_incomplete_not_cached",
+                f"batch {i:02d}: {unreachable_parts} of {len(parts)} polygon "
+                "part(s) could not be fetched; the batch is NOT marked current "
+                "and will be re-downloaded. Re-run `make walkgraph`.",
+            )
+            graphs.append(g)
+            continue
+
         ox.save_graphml(g, cache)
-        write_marker(i, batch, buffer_m, g)
-        log.info("batch %02d: %d nodes, %d edges from %d part(s)",
-                 i, g.number_of_nodes(), g.number_of_edges(), len(subs))
+        # parts_requested counts only the parts that should have returned
+        # data: a genuinely empty polygon is a complete answer.
+        write_marker(i, batch, buffer_m, g,
+                     parts_requested=len(parts) - empty_parts,
+                     parts_fetched=len(subs))
         graphs.append(g)
 
     log.info("merging %d batch graphs", len(graphs))
