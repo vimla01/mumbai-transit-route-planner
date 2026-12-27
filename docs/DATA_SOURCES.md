@@ -643,63 +643,96 @@ it globally would collapse `DADAR METRO` into the suburban `DADAR`, which is
 precisely the silent auto-merge this project forbids. A test asserts the
 global normaliser still tells them apart.
 
-### 10.6 What needs human review — 15 names
+### 10.6 Matching resolved — all 69 stations
 
-`make metro-report` resolves 54 of 69 station slots and prints the rest. It
-applies nothing.
+`make metro-report` now resolves **12/12, 27/27 and 30/30** with nothing
+ambiguous, no two stations sharing a node, and consecutive spacing inside
+638–1,891 m on every line. Two mechanisms got it there.
 
-**Ambiguous (3)** — one name, several subway nodes:
+**Duplicate OSM nodes are folded, and the fold is printed.** Two features
+whose names are already identical after normalisation and which sit within
+250 m are one station recorded twice:
 
-| name | nodes | note |
+```
+DUPLICATE NODES FOLDED (same name, within 250 m -- one station mapped twice):
+  2x Eksar, 6 m apart
+  2x Marol Naka, 103 m apart
+```
+
+This is not the auto-merge the project forbids — that rule is about *fuzzy*
+matching joining two different stations. The threshold has a 2.5x margin over
+the closest genuinely distinct metro stations (638 m), a namesake pair further
+apart than 250 m stays ambiguous rather than being fused, and the first real
+node is kept rather than averaging, which would invent a coordinate that is no
+station's.
+
+Marol Naka deserves the detail. It is the Line 1 / Line 3 interchange, and OSM
+has two nodes 103 m apart with no line suffix — unlike Dahisar (East), which
+OSM does tag `[Line 7]` / `[Line 2]` / `[Line 9]`. Neighbour distances do not
+separate them: summed against the Line 1 neighbours both come to **1,628 m**.
+The data does not say which is which, so nothing pretends to — both lines use
+one node and the interchange is a same-station change.
+
+**The other 12 are aliases.** All were suggested by the report and checked
+against line geometry before being written:
+
+| timetable name | OSM name | why |
 |---|---|---|
-| `MAROL NAKA` (Lines 1 and 3) | 2, 98 m apart | genuinely two stations — the Line 1 and Line 3 halves of the interchange |
-| `EKSAR` (MMAD) | 2, 7 m apart | looks like a true OSM duplicate |
+| `ANDHERI` | Andheri L1 | Line 1, **not** the Western line station 776 m away |
+| `GHATKOPAR` | Ghatkopar L1 | Line 1, **not** the Central line station 920 m away |
+| `WESTERN EXP HIGHWAY` | Western Express Highway | abbreviation |
+| `CHAKALA(JB NAGAR)` | Chakala - J.B. Nagar | punctuation |
+| `CSMT METRO` | Chhatrapati Shivaji Maharaj Terminus | abbreviation |
+| `JSS METRO` | Jagannath Shankar Sheth Metro | initialism |
+| `SIDDHIVINAYAK` | Siddhivinayak Temple | OSM appends Temple |
+| `BKC` | Bandra Kurla Complex | initialism |
+| `CSMI AIRPORT - T1 (DOMESTIC)` | …International Airport - T1 | abbreviation |
+| `CSMI AIRPORT - T2 (INTERNATIONAL)` | …International Airport - T2 | abbreviation |
+| `DAHISAR (EAST)` | Dahisar (East) [Line 7] | three nodes within 120 m; MMAD arrives on Line 7 |
+| `MANDAPESHWAR` | Mandapeshwar - I.C. Colony | OSM appends I.C. Colony |
 
-**Unmatched (12)** — all twelve have the correct OSM node in the top 3
-suggestions, 10 of them ranked first:
+### 10.7 `aliases.csv` gained a `scope` column
 
-| timetable name | top suggestion | rank |
-|---|---|---|
-| `ANDHERI` (L1) | Andheri L1 | 1 |
-| `GHATKOPAR` (L1) | Ghatkopar L1 | 1 |
-| `WESTERN EXP HIGHWAY` | Western Express Highway | 1 |
-| `CHAKALA(JB NAGAR)` | Chakala - J.B. Nagar | 1 |
-| `JSS METRO` | Jagannath Shankar Sheth Metro | 1 |
-| `SIDDHIVINAYAK` | Siddhivinayak Temple | 1 |
-| `BKC` | Bandra Kurla Complex | 1 |
-| `DAHISAR (EAST)` | Dahisar (East) [Line 7] | 1 |
-| `MANDAPESHWAR` | Mandapeshwar - I.C. Colony | 1 |
-| `CSMT METRO` | Chhatrapati Shivaji Maharaj Terminus | 2 |
-| `CSMI AIRPORT - T1 (DOMESTIC)` | …International Airport - T1 | 2 |
-| `CSMI AIRPORT - T2 (INTERNATIONAL)` | …International Airport - T2 | 2 |
+`ANDHERI` and `GHATKOPAR` name a suburban station **and** a Metro Line 1
+station. A global row saying `ANDHERI -> Andheri L1` would be a false
+statement about the Western line station in a file whose only purpose is the
+human sign-off record.
 
-The three that do not rank first all fail the same way: string similarity
-cannot expand an abbreviation, so `CSMT` scores poorly against *Chhatrapati
-Shivaji Maharaj Terminus*. Ranking is a convenience for the reviewer and not
-a correctness mechanism, so this is recorded rather than tuned — fitting the
-scorer to twelve known answers would make it look better without making it
-more trustworthy.
+Suburban matching happens to prefer its exact match and would never read that
+row — but relying on resolution order to keep a wrong statement harmless is
+not the same as not writing it. So a row may now carry `scope`: empty means
+every caller, exactly as before, and `metro` means metro matching only. A test
+asserts the suburban alias set is unchanged by the twelve metro rows.
 
-Suggestions are ranked on **name similarity and distance together**. Distance
-alone is not enough: the expected position is interpolated from resolved
-neighbours, and where half a line is unresolved several names collapse onto
-the same point — on Line 1 that ranked *Jagruti Nagar* 0 m from `GHATKOPAR`.
-Name similarity is the independent signal that surfaces `Ghatkopar L1`.
+Metro rows also carry **no `verified_m`**. The suburban column holds the
+distance between Mobond's own coordinate and the OSM node; for metro there is
+no such coordinate (§10.5), so a number there would be invented. A test
+enforces that the column stays empty on metro rows and that each one carries a
+note instead.
 
-`DAHISAR (EAST)` deserves a note: OSM has **three** nodes there, tagged
-`[Line 7]`, `[Line 2]` and `[Line 9]`, within 120 m of each other. `MMAD` is
-the Line 7 + 2A through service, so `[Line 7]` is the right one, but that is a
-judgement to record in `aliases.csv`, not something to infer.
+### 10.8 What the ranking could not do
 
-### 10.7 Not yet done
+The report's suggestions put the right node first for 10 of 12 names. The
+other two — `CSMT METRO` and the airport terminals — rank second, and all
+three fail identically: string similarity cannot expand an abbreviation, so
+`CSMT` scores 20% against *Chhatrapati Shivaji Maharaj Terminus*.
 
-Nothing is written to `aliases.csv`; that is a human edit, and the GTFS build
-is not wired up until it happens. Also outstanding once it is:
+This is recorded rather than fixed. Ranking is a convenience for whoever reads
+the report, not a correctness mechanism — the structural checks are what make
+a match trustworthy. Tuning the scorer against twelve answers already known
+would make it look better without making it more reliable on the thirteenth.
 
+### 10.9 Not yet done
+
+The three lines are not in the feed yet. Still outstanding:
+
+- **Wiring `METRO_LINES` into `build_gtfs.py`**, with GTFS `route_type=1`
+  (subway) rather than `2` (rail).
 - **Interchange footpaths.** `ANDHERI` and `GHATKOPAR` are the only exact name
-  collisions with the suburban network, and they are real interchanges —
+  collisions with the suburban network and they are real interchanges —
   separate stations needing walking transfers, never a merge. Phase 2 derives
   those from the walk graph, which may need re-export to cover the Line 3
   corridor south of Mahim.
-- **Route colours and `route_type`.** Metro is GTFS `route_type=1` (subway),
-  not `2` (rail).
+- **A metro oracle run.** The RAPTOR/TD-Dijkstra check should be re-run once
+  metro is in the feed; a network with two modes and real interchange is a
+  harder test than suburban rail alone.

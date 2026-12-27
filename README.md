@@ -27,7 +27,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | — | Independent GTFS validation | **done** |
 | — | Load testing (k6) | **done** |
 | — | Docker image + GitHub Actions CI | **done** |
-| 8 | Mumbai Metro (lines 1, 3, 7+2A) | **investigated** — 15 names await review |
+| 8 | Mumbai Metro (lines 1, 3, 7+2A) | **matched** — 69/69 stations resolved; not yet in the feed |
 
 ## What Phase 1 produces
 
