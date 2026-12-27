@@ -494,21 +494,104 @@ Capacity, measured the same way as the earlier rounds:
 also shows A\* pulling further ahead of Dijkstra, median ratio 2.42x to 2.62x
 and p95 1.03x to 1.15x, since both share this heap but A\* pops fewer nodes.
 
+### Fourth round: a bucket queue that didn't work
+
+`pop` was still the largest line at 19.8% after the 4-ary rewrite, and the
+textbook answer to "the priority queue dominates and the weights are integers"
+is Dial's algorithm: one bucket per distance value, O(1) insert and
+extract-min, no comparison tree at all.
+
+It was built, measured, and **is not used**. The measurement is the deliverable.
+
+#### Sizing it first
+
+Edge lengths are exported to two decimals, so integer centimetres are lossless
+against the source rather than a further approximation — the agreement test
+puts the residual at 0.1 mm. The largest edge is 3,358.62 m, so the circular
+bucket array needs 335,863 entries, about 2.7 MB of bucket state per searcher.
+
+The number that decided it came first, before any code:
+
+| bucket width | probes per search | pops per search | ratio |
+|---|---|---|---|
+| 1 cm (lossless) | 1,421,201 | 11,670 | **122x** |
+| 10 cm | 142,120 | 11,670 | 12.2x |
+| 1 m | 14,212 | 11,670 | 1.2x |
+
+Dial's costs O(m + D/w): it pays for every bucket it **scans**, empty or not,
+where D is the distance range covered and w the bucket width. That is a fine
+trade when many nodes are packed into a small range of integer weights — the
+case it was designed for. This graph is the opposite: centimetre-precise
+weights over a search spanning kilometres, so at lossless width it scans 122
+buckets for every useful pop.
+
+Production is worse, not better. Street walks are capped at 2.5 km and settle
+a p95 of ~1,400 nodes, so the ratio there is nearer 178x: shorter searches
+cover a similar centimetre range while settling far fewer nodes.
+
+#### Measured anyway
+
+The project's rule — don't claim an algorithm is faster without benchmarking
+it on the same data and queries — cuts both ways, so it was built. Same loop,
+same pairs, same seed, only the queue differs:
+
+| | time | nodes settled | allocations |
+|---|---|---|---|
+| 4-ary heap | **1.08 ms** | 12,864 | 0 |
+| Dial bucket queue | 4.84 ms | 12,923 | 0 |
+
+**4.4x slower**, with the same nodes settled — the same work through a much
+more expensive queue. The arithmetic lands where the sizing table predicted:
+~1.42 M probes at roughly 2.6 ns each is ~3.7 ms of pure scanning on top of
+~1.1 ms of actual search.
+
+#### Why widening the buckets is not available
+
+The obvious rescue is wider buckets, and the table shows 1 m would fix the
+ratio. It is not an option here. Nodes inside one bucket pop in arbitrary
+order, so a width of w lets a node be finalised up to w above its true
+distance. This project asserts that A\* and Dijkstra agree **exactly**, the
+oracle checks it on 1,000 queries, and the resulting distances are shown to
+users and must stay consistent with the footpaths the Python pipeline bakes
+into `transfers.txt`. Trading exactness for queue speed would unpick all of
+that to save a fraction of 20% of CPU.
+
+#### The bug worth remembering
+
+The first version used an intrusive chain with one `next` slot per node, and
+lazy deletion — push a node again when it is relaxed to a shorter distance,
+skip the stale copy on pop. That is standard for a binary heap and **wrong
+here**: with one slot per node rather than per entry, a node sitting in two
+buckets corrupts both chains. It showed up as a reachable target reported
+unreachable, caught by the agreement test on the first run.
+
+The fix is a real decrease-key: doubly-linked buckets, so a node can be
+unlinked from its old bucket in O(1) and moved. Lazy deletion and intrusive
+storage are not compatible — one needs an entry per insertion, the other
+allows only one per node.
+
+#### What would fit
+
+A **radix heap** is the member of this family suited to a large weight range:
+exponentially widening buckets, about log2(335,863) ≈ 19 of them, redistributed
+as the minimum advances. It keeps exactness and never scans a long run of
+empty buckets. It is also considerably more intricate than a 4-ary heap, and
+it is not measured here, so nothing is claimed about it.
+
+The code stays in `bucketqueue.go`, off the request path, with its benchmark.
+It costs production nothing — the centimetre quantisation is built by
+`newBucketQueue`, not by `Load`.
+
 ### Still outstanding
 
-`pop` is *still* the largest single line, at 19.8% against 21.3% before. A 12%
-cheaper heap moves its share by about a point and a half; it does not change
-what the search fundamentally does, which is pop eleven to thirteen thousand
-nodes scattered across a 62k-node graph and miss cache on most of them.
+`pop` remains the largest single line at 19.8% of server CPU. Four rounds in,
+the honest summary is that the walk search is near the limit of what a better
+priority queue can give: the cost is settling eleven to thirteen thousand
+nodes scattered across a 62k-node graph and missing cache on most of them.
 
-Getting past that needs a different shape, not a better constant — a bucket
-queue exploiting integer-metre edge weights, or simply fewer pops via a
-bidirectional or contraction-hierarchy search. Those are design changes rather
-than optimisations, and none of them is measured here.
-
-`internal/tddijkstra` still uses its own binary heap. It is the correctness
-oracle, not a request path, and the profile has never flagged it; leaving it
-alone also means the two implementations are not accidentally coupled.
+Getting materially past it means popping fewer nodes, not popping them
+faster — bidirectional search, or contraction hierarchies. Those are design
+changes, and neither is measured here.
 
 
 ## Thresholds

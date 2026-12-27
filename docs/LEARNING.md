@@ -1517,9 +1517,9 @@ search does, which is pop eleven to thirteen thousand nodes scattered across a
 62k-node graph and miss cache on most of them.
 
 Getting past that is a different shape, not a better constant: a bucket queue
-exploiting integer-metre weights, or fewer pops via bidirectional search or
-contraction hierarchies. Those are design changes. None is measured here, so
-none is claimed.
+exploiting integer weights, or fewer pops via bidirectional search or
+contraction hierarchies. Those are design changes. The bucket queue is measured
+below — it loses. The other two are not measured here, so neither is claimed.
 
 ## Likely interview questions
 
@@ -1550,5 +1550,128 @@ the third was a genuine no-op.
 
 **Is the heap still your bottleneck?**
 Yes — `pop` is 19.8% of server CPU, still the largest line. That's intrinsic
-to settling ~12,000 scattered nodes per search. The next real step would be a
-bucket queue or fewer pops, not a better heap.
+to settling ~12,000 scattered nodes per search. A bucket queue was the obvious
+next step; I built it and it was 4.4x slower. See below.
+
+---
+
+# The bucket queue that lost, and why that's worth keeping
+
+Dial's algorithm is the textbook answer to "my priority queue dominates and my
+weights are integers": one bucket per distance value, O(1) insert and
+extract-min, no comparison tree. I built it. It is **4.4x slower** than the
+4-ary heap and is not used.
+
+## Concepts
+
+### Dial's pays for buckets it scans, not just buckets it uses
+
+The complexity is O(m + D/w) — D the distance range a search covers, w the
+bucket width. The `m` term is the attractive part; the `D/w` term is the one
+that decides it, because an empty bucket still costs a probe.
+
+That is a good trade for dense graphs with small integer weights, which is
+what Dial's was designed for. This graph is the opposite: edge lengths are
+centimetre-precise and a search spans kilometres.
+
+I sized it before writing any code:
+
+| bucket width | probes/search | pops/search | ratio |
+|---|---|---|---|
+| 1 cm (lossless) | 1,421,201 | 11,670 | **122x** |
+| 10 cm | 142,120 | 11,670 | 12.2x |
+| 1 m | 14,212 | 11,670 | 1.2x |
+
+122 probes per useful pop. Production is worse — walks are capped at 2.5 km
+and settle only ~1,400 nodes, so the ratio there is nearer 178x. **Short
+searches are worse for bucketing, not better**, because the centimetre range
+barely shrinks while the node count collapses.
+
+### Measuring it anyway
+
+The project's rule is that no algorithm is called faster without benchmarking
+it on the same data and queries. That cuts both ways, so a prediction of
+"slower" needed the same evidence:
+
+| | time | nodes settled |
+|---|---|---|
+| 4-ary heap | **1.08 ms** | 12,864 |
+| Dial bucket queue | 4.84 ms | 12,923 |
+
+Identical work, 4.4x the time. And the arithmetic closes: ~1.42 M probes at
+~2.6 ns is ~3.7 ms of scanning on top of ~1.1 ms of search. Getting a
+prediction confirmed to that precision is the part that makes it worth having
+built rather than argued.
+
+### Why the obvious rescue isn't available
+
+Widening buckets to 1 m fixes the ratio. It also means nodes inside a bucket
+pop in arbitrary order, so a node can be finalised up to w above its true
+distance.
+
+That is unaffordable here for reasons that have nothing to do with speed: the
+oracle asserts A\* and Dijkstra agree **exactly** over 1,000 queries, the
+distances are shown to users, and they have to stay consistent with the
+footpaths the Python pipeline bakes into `transfers.txt`. An approximation
+deep in the queue would quietly unpick a correctness story the whole project
+rests on, to save a fraction of 20% of CPU.
+
+**A constraint from somewhere else in the system can rule out an optimisation
+no profile would object to.**
+
+### Lazy deletion and intrusive storage are incompatible
+
+The first version used an intrusive chain — one `next` slot per node — plus
+lazy deletion: when a node is relaxed to a shorter distance, push it again and
+skip the stale copy on pop. That is exactly how the binary heap works.
+
+It is wrong here. With one slot per *node* rather than per *entry*, a node
+sitting in two buckets corrupts both chains. It surfaced as a reachable target
+reported unreachable, on the agreement test's first run.
+
+The fix is a real decrease-key: doubly-linked buckets, so a node is unlinked
+from its old bucket in O(1) and moved. Worth remembering as a rule — **lazy
+deletion needs storage per insertion; intrusive storage allows only one slot
+per node. You can have either, not both.**
+
+### What would actually fit
+
+A radix heap: exponentially widening buckets, ~log2(335,863) ≈ 19 of them,
+redistributed as the minimum advances. Exact, and it never scans a long run of
+empties. Considerably more intricate than a 4-ary heap, unmeasured here, so
+unclaimed.
+
+## Likely interview questions
+
+**Why did you keep code that lost?**
+Because the measurement is the result. The next person to look at that profile
+will have the same idea — `pop` is 20% of CPU and the weights are integers —
+and the benchmark answers it in one run instead of a day. A negative result
+that is reproducible is cheaper to keep than to rediscover.
+
+**How did you know to size it before building it?**
+Dial's cost is dominated by buckets scanned, so the ratio of distance range to
+nodes settled decides it. Both were a short instrumented run away. It came out
+at 122 probes per pop, which predicted the ~4x loss I later measured — so the
+cheap calculation and the expensive experiment agreed, which is the point of
+doing the cheap one first.
+
+**You could have used wider buckets.**
+Only by giving up exactness: nodes within a bucket pop in arbitrary order, so
+distances drift by up to the bucket width. The oracle checks A\* and Dijkstra
+agree exactly on 1,000 queries, and the distances have to match what the
+Python pipeline bakes into the feed. The blocker wasn't performance, it was a
+constraint from the other end of the system.
+
+**What was the bug?**
+I reused the heap's lazy-deletion pattern with an intrusive chain. One
+`next` slot per node can't hold a node in two buckets, so pushing a relaxed
+node a second time corrupted both chains — a reachable target came back
+unreachable. Dial's needs a genuine decrease-key with doubly-linked buckets.
+
+**So what would you do next?**
+Stop optimising the queue. Four rounds in, the cost is settling ~12,000
+scattered nodes and missing cache on most of them. Popping them faster has
+roughly run out; popping fewer of them — bidirectional search, contraction
+hierarchies — is the next real step, and it's a design change rather than an
+optimisation.

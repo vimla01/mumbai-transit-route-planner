@@ -249,7 +249,16 @@ constant so each half could be measured separately, which was worth doing:
 opposite of what the cache-line argument predicted. Arity 8 was measured too,
 and is worse than 4.
 
-**Together the three rounds moved the capacity knee from ~1,200 to ~2,300 req/s.**
+A fourth round is in the repo as a **negative result**: `pop` was still the
+largest line, so I built a Dial bucket queue — and it is 4.4x slower
+(4.84 ms against 1.08 ms, same nodes settled). Dial's pays for every bucket it
+scans, and at lossless centimetre width this graph scans 122 buckets per
+useful pop. Wider buckets would fix that and lose exactness, which the oracle
+and the Python-generated footpaths both forbid. The code and its benchmark
+stay in `bucketqueue.go`, off the request path, so the next person to have the
+same idea gets the answer in one run.
+
+**Together the three shipped rounds moved the capacity knee from ~1,200 to ~2,300 req/s.**
 At 2000 req/s the server now drops nothing, where originally it dropped 6,698.
 Details, the caveats, the floating-point subtlety that needed a deliberate
 safety margin, and one tempting number the docs deliberately *don't* quote are
