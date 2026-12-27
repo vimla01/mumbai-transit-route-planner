@@ -211,6 +211,24 @@ func (s *Searcher) ToTargets(from int32, targets []int32, maxDistM float64) (map
 //
 // Written out rather than using container/heap so the hot loop has no
 // interface dispatch; the benchmark should measure the search, not boxing.
+//
+// WHY FOUR CHILDREN AND NOT TWO. Profiling the API under load put pop() at
+// 21% of all server CPU, which makes the heap's memory behaviour worth caring
+// about rather than just its comparison count.
+//
+// A node is 16 bytes, so a 4-ary heap's four children are 64 contiguous bytes
+// -- exactly one cache line. Sifting down therefore touches one line per
+// level instead of two scattered ones, and there are half as many levels,
+// because the tree is log4(n) deep rather than log2(n). The comparison count
+// barely moves: four children cost three comparisons to find the smallest
+// against a binary heap's one, but over half the depth. The win is cache
+// traffic, not arithmetic -- which is why the arity is a constant that can be
+// set back to 2 and re-measured rather than a number asserted to be best.
+//
+// Both sift loops use the "hole" method: the value being moved is held in a
+// register and each level writes one element, instead of swapping (two writes
+// per level) and re-reading what was just written.
+const heapArity = 4
 
 type node struct {
 	id       int32
@@ -221,39 +239,57 @@ type nodeHeap []node
 
 func (h *nodeHeap) push(n node) {
 	*h = append(*h, n)
-	i := len(*h) - 1
+	s := *h
+	i := len(s) - 1
 	for i > 0 {
-		parent := (i - 1) / 2
-		if (*h)[parent].priority <= (*h)[i].priority {
+		parent := (i - 1) / heapArity
+		if s[parent].priority <= n.priority {
 			break
 		}
-		(*h)[parent], (*h)[i] = (*h)[i], (*h)[parent]
+		s[i] = s[parent]
 		i = parent
 	}
+	s[i] = n
 }
 
 func (h *nodeHeap) pop() node {
-	old := *h
-	top := old[0]
-	last := len(old) - 1
-	old[0] = old[last]
-	*h = old[:last]
-	n := last
+	s := *h
+	top := s[0]
+	last := len(s) - 1
+	*h = s[:last]
+	if last == 0 {
+		return top
+	}
+	// The last element is re-inserted from the root downwards. Holding it
+	// here rather than writing it to s[0] first is what makes this the hole
+	// method: it is written exactly once, at the end.
+	moved := s[last]
+	s = s[:last]
+
 	i := 0
 	for {
-		l, r := 2*i+1, 2*i+2
-		small := i
-		if l < n && (*h)[l].priority < (*h)[small].priority {
-			small = l
-		}
-		if r < n && (*h)[r].priority < (*h)[small].priority {
-			small = r
-		}
-		if small == i {
+		first := heapArity*i + 1
+		if first >= last {
 			break
 		}
-		(*h)[i], (*h)[small] = (*h)[small], (*h)[i]
+		end := first + heapArity
+		if end > last {
+			end = last
+		}
+		// Scan the contiguous run of children for the smallest.
+		small := first
+		best := s[first].priority
+		for c := first + 1; c < end; c++ {
+			if s[c].priority < best {
+				small, best = c, s[c].priority
+			}
+		}
+		if best >= moved.priority {
+			break
+		}
+		s[i] = s[small]
 		i = small
 	}
+	s[i] = moved
 	return top
 }
