@@ -25,12 +25,12 @@ data and queries described here; nothing is quoted from a paper.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 118.1 us | 177.0 us | 1.50x |
-| p95 | 191.7 us | 438.4 us | 2.29x |
-| p99 | 239.3 us | 497.6 us | 2.08x |
-| mean | 113.6 us | 201.1 us | 1.77x |
-| min | 2.5 us | 28.5 us | |
-| max | 378.6 us | 784.0 us | |
+| median | 118.9 us | 174.0 us | 1.46x |
+| p95 | 190.5 us | 451.1 us | 2.37x |
+| p99 | 228.6 us | 498.5 us | 2.18x |
+| mean | 115.8 us | 204.5 us | 1.77x |
+| min | 1.9 us | 28.4 us | |
+| max | 459.0 us | 871.3 us | |
 
 Work done per query:
 
@@ -46,9 +46,9 @@ Work done per query:
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 105673 | 464 | 7 |
-| RAPTOR (fresh searcher per query) | 160944 | 43855 | 53 |
-| TD-Dijkstra (pooled searcher) | 199459 | 11 | 0 |
+| RAPTOR (pooled searcher) | 107167 | 465 | 7 |
+| RAPTOR (fresh searcher per query) | 152269 | 43855 | 53 |
+| TD-Dijkstra (pooled searcher) | 200902 | 12 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
 a `sync.Pool`: reusing one turns 53 allocations per query into 7.
@@ -66,9 +66,9 @@ algorithms rather than two libraries' calling conventions.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 507.8 us | 1007.1 us | 1.98x |
-| p95 | 2158.1 us | 2439.5 us | 1.13x |
-| mean | 745.4 us | 1090.6 us | 1.46x |
+| median | 339.7 us | 890.5 us | 2.62x |
+| p95 | 1821.9 us | 2100.7 us | 1.15x |
+| mean | 650.1 us | 970.3 us | 1.49x |
 | nodes settled | 5096 | 11290 | 2.22x |
 
 **Distances identical on 68 of 68 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
@@ -84,10 +84,10 @@ agreement is the evidence for that, not an assumption.
 
 | | |
 |---|---|
-| median | 623.7 us |
-| p95 | 3735.6 us |
-| p99 | 4788.2 us |
-| max | 5175.0 us |
+| median | 464.4 us |
+| p95 | 3431.2 us |
+| p99 | 3716.5 us |
+| max | 3927.0 us |
 | walk nodes settled per plan | 1328 |
 | RAPTOR routes scanned per plan | 611 |
 

@@ -93,13 +93,13 @@ After both optimisations below, the same sweep:
 | offered req/s | dropped | station p95 | door-to-door p95 | 5xx |
 |---|---|---|---|---|
 | 200 | 0 | 2.2 ms | 16.7 ms | 0 |
-| 1500 | 0 | 2.0 ms | 15.9 ms | 0 |
-| 2000 | 262 | 104.2 ms | 197.4 ms | 0 |
-| 2500 | 1854 | 293.4 ms | 517.2 ms | 0 |
+| 1500 | 0 | 2.0 ms | 15.3 ms | 0 |
+| 2000 | 0 | 2.0 ms | 11.1 ms | 0 |
+| 2500 | 534 | 42.6 ms | 74.3 ms | 0 |
 
-**The knee moved from roughly 1,200 req/s to roughly 1,900.** Note that k6 is
-now a comparable consumer of the shared box, so part of what remains is the
-measurement rather than the engine.
+**The knee moved from roughly 1,200 req/s to roughly 2,300** across the three
+rounds below. Note that k6 is now a comparable consumer of the shared box, so
+part of what remains is the measurement rather than the engine.
 
 A ramp to 4000 req/s produced 109,860 dropped iterations, a door-to-door p95
 of 9.09 s, and the first real failures: 17% of door-to-door requests, which is
@@ -107,8 +107,8 @@ the server's own 5 s `http.TimeoutHandler` cutting them off.
 
 ### What this says
 
-**Capacity is about 1,200 req/s for this mix** (≈1,900 after the two changes
-described below). Up to there, latency grows
+**Capacity is about 1,200 req/s for this mix** (≈2,300 after the three
+changes described below). Up to there, latency grows
 gently and nothing is dropped. Past it, the queue grows faster than it drains
 and latency goes superlinear — the classic shape.
 
@@ -438,12 +438,77 @@ explanation either — `runtime.mallocgc` was 1.1% before and 1.4% after, so the
 The figures above — a cool-start microbenchmark, a profile share, and a
 drop-count threshold — are the ones that mean something.
 
+### Third round: the priority queue
+
+With snapping fixed, `walk.nodeHeap.pop` was the largest single line in the
+profile at 21% of server CPU. A `node` is 16 bytes, so a 4-ary heap's four
+children occupy exactly one 64-byte cache line, and the tree is half as deep.
+
+Two things changed, and because they could easily be confused for each other
+the arity was made a **constant** so each could be measured on its own:
+
+1. **The hole method.** Both sift loops used to swap — two writes per level,
+   re-reading what was just written. Now the value being moved is held and
+   each level writes one element, with a single final write at the end.
+2. **Arity 2 to 4.**
+
+### What the third round bought
+
+Medians of five runs, each from a cooled machine, real 61,729-node graph:
+
+| | A\* | Dijkstra |
+|---|---|---|
+| original (swap, binary) | 1.342 ms | 1.233 ms |
+| hole method, still binary | 1.214 ms | 1.114 ms |
+| hole method, 4-ary | **1.188 ms** | **1.078 ms** |
+| net | **-11.5%** | **-12.6%** |
+
+**The arity change was the smaller half of it.** The hole method alone
+accounts for about 10 points; going from two children to four adds 2 to 3
+more. The prediction that cache lines would dominate was only mildly right —
+most of the gain came from the write pattern, which was bundled in alongside
+it. Worth recording, because the arity is the interesting-sounding change and
+the memcpy-shaped one is what actually paid.
+
+Since the arity is a constant, 8 was measured too rather than assumed away:
+
+| arity | Dijkstra median |
+|---|---|
+| 2 | 1.114 ms |
+| 4 | **1.078 ms** |
+| 8 | 1.124 ms |
+
+Eight children span two cache lines and cost seven comparisons per level, and
+it lands back at roughly binary performance. Four is a real optimum here, not
+a folk number.
+
+Capacity, measured the same way as the earlier rounds:
+
+| offered req/s | after grid rewrite | after heap |
+|---|---|---|
+| 1500 | 0 dropped | 0 dropped |
+| 2000 | 262 dropped, door p95 197 ms | **0 dropped, 11.1 ms** |
+| 2500 | 1,854 dropped | **534 dropped** |
+
+**The knee moved from roughly 1,900 req/s to roughly 2,300.** `make bench`
+also shows A\* pulling further ahead of Dijkstra, median ratio 2.42x to 2.62x
+and p95 1.03x to 1.15x, since both share this heap but A\* pops fewer nodes.
+
 ### Still outstanding
 
-`walk.nodeHeap.pop` is now the largest single line at 21% of server CPU, with
-`raptor.Searcher.Search` at 24%. The heap is a plain binary heap of
-`{int32, float64}`; a 4-ary heap trades more comparisons per level for far
-fewer cache misses and usually wins at this size. Unmeasured, so unclaimed.
+`pop` is *still* the largest single line, at 19.8% against 21.3% before. A 12%
+cheaper heap moves its share by about a point and a half; it does not change
+what the search fundamentally does, which is pop eleven to thirteen thousand
+nodes scattered across a 62k-node graph and miss cache on most of them.
+
+Getting past that needs a different shape, not a better constant — a bucket
+queue exploiting integer-metre edge weights, or simply fewer pops via a
+bidirectional or contraction-hierarchy search. Those are design changes rather
+than optimisations, and none of them is measured here.
+
+`internal/tddijkstra` still uses its own binary heap. It is the correctness
+oracle, not a request path, and the profile has never flagged it; leaving it
+alone also means the two implementations are not accidentally coupled.
 
 
 ## Thresholds

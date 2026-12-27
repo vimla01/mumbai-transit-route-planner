@@ -1424,3 +1424,131 @@ ring expansion gives a three-line termination proof. None of what was slow was
 the index's shape. It was the constant factor inside the scan, which is
 exactly the thing a profile is good at finding and an asymptotic argument is
 not.
+
+---
+
+# The 4-ary heap, and being right for the wrong reason
+
+After the first two rounds, `walk.nodeHeap.pop` was the largest single line in
+the profile at 21% of server CPU.
+
+## Concepts
+
+### Why arity 4 and not 2
+
+A binary heap is log2(n) deep; a 4-ary heap is log4(n), so half as many
+levels. That sounds like it should cost more comparisons — finding the
+smallest of four children takes three comparisons against a binary heap's one
+— and roughly it does, per level. The counts nearly cancel.
+
+The reason to do it anyway is **memory**. A `node` here is 16 bytes, so four
+children are 64 contiguous bytes: exactly one cache line. Sifting down touches
+one line per level instead of two scattered ones, over half as many levels.
+On a graph where the heap holds thousands of entries and nothing fits in L1,
+cache traffic is the cost that matters, not comparison count.
+
+### The hole method
+
+Both sift loops originally *swapped*: two writes per level, and each level
+re-read the element it had just written. The hole method holds the moving
+value in a register, writes one element per level, and writes the moving value
+once at the end. Same number of comparisons, roughly half the writes.
+
+### Measure the two separately, or you learn nothing
+
+Arity and the hole method went in together, which would normally make them
+impossible to attribute. Making the arity a **constant** fixes that: the same
+code compiles at 2 or 4, so each can be measured alone.
+
+That turned out to matter, because the answer was not what I predicted:
+
+| | A\* | Dijkstra |
+|---|---|---|
+| original (swap, binary) | 1.342 ms | 1.233 ms |
+| hole method, still binary | 1.214 ms | 1.114 ms |
+| hole method, 4-ary | **1.188 ms** | **1.078 ms** |
+
+**The hole method was worth ~10 points; the arity change added 2 to 3.** The
+cache-line argument — the interesting one, the one I led with — is the smaller
+half. Most of the win came from writing less, which I had bundled in almost as
+an afterthought. Had they shipped together I would have written up a confident,
+wrong explanation of my own benchmark.
+
+### A constant also lets you check you are at the optimum
+
+Because the arity was parameterised, 8 cost one more measurement rather than
+an assumption:
+
+| arity | Dijkstra median |
+|---|---|
+| 2 | 1.114 ms |
+| 4 | **1.078 ms** |
+| 8 | 1.124 ms |
+
+Eight children span two cache lines and cost seven comparisons a level, and it
+lands back around binary performance. Four is a measured optimum, not a number
+copied from a blog post.
+
+### Testing a data structure needs something that is not that data structure
+
+`TestAStarAgreesWithDijkstra` cannot validate this heap: both algorithms use
+it, so a heap that mis-orders corrupts both identically and the comparison
+still passes. A shared dependency makes two "independent" implementations
+agree on being wrong.
+
+So the heap is tested directly against `sort.Float64s` — pushes and pops
+interleaved the way a search actually drives it, with the parent/child
+invariant asserted throughout. And since a passing test proves nothing until
+you know it can fail, three deliberate mutations were introduced: an
+off-by-one in the child index (caught), push using a binary parent while pop
+used 4-ary (caught), and `>=` flipped to `>` in the sift-down stop condition
+(not caught — and correctly so, since it only differs on ties, where stopping
+early still leaves a valid heap).
+
+## What it bought, and what it did not
+
+Net ~12% off both walk searches, and the capacity knee moved from ~1,900 to
+~2,300 req/s — at 2000 req/s the server now drops nothing, where it dropped
+262 before.
+
+But `pop` is **still** the largest line, 19.8% against 21.3%. Making a heap
+12% cheaper moves its share by a point and a half. It does not change what the
+search does, which is pop eleven to thirteen thousand nodes scattered across a
+62k-node graph and miss cache on most of them.
+
+Getting past that is a different shape, not a better constant: a bucket queue
+exploiting integer-metre weights, or fewer pops via bidirectional search or
+contraction hierarchies. Those are design changes. None is measured here, so
+none is claimed.
+
+## Likely interview questions
+
+**Why would a 4-ary heap be faster when it does more comparisons?**
+Because comparisons aren't the bottleneck, cache misses are. A node is 16
+bytes, so four children sit in one 64-byte cache line, and the tree is half as
+deep — one cache line per level over half the levels. The extra comparisons
+happen on data already in L1.
+
+**How much did the arity actually buy?**
+Two to three percent. The other ten came from switching the sift loops from
+swapping to the hole method, which I changed at the same time. I only know the
+split because I made the arity a constant and measured 2 and 4 with otherwise
+identical code — otherwise I'd have attributed all of it to the arity and been
+mostly wrong.
+
+**Why not arity 8 or 16?**
+I measured 8: it's worse than 4 and about the same as binary. Eight children
+span two cache lines, which gives back the thing that made 4 work, and costs
+seven comparisons per level.
+
+**How do you know the heap is correct?**
+Directly, against `sort.Float64s`, with interleaved pushes and pops and the
+invariant checked throughout — not via the search tests, because A* and
+Dijkstra share this heap and would fail together. I also mutated the code
+three ways to confirm the tests actually catch breakage; two were caught and
+the third was a genuine no-op.
+
+**Is the heap still your bottleneck?**
+Yes — `pop` is 19.8% of server CPU, still the largest line. That's intrinsic
+to settling ~12,000 scattered nodes per search. The next real step would be a
+bucket queue or fewer pops, not a better heap.

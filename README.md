@@ -241,12 +241,19 @@ ring.
 | allocations per snap | 12 | **0** |
 | grid share of server CPU | 9.34% | **1.65%** |
 
-**Together the two rounds moved the capacity knee from ~1,200 to ~1,900 req/s.**
-At 1500 req/s the door-to-door p95 is now 15.9 ms with nothing dropped, against
-855 ms and 630 dropped before. Details, the caveats, the floating-point
-subtlety that needed a deliberate safety margin, and one tempting number the
-docs deliberately *don't* quote are in
-[docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
+A third round replaced the binary heap behind both walk searches with a 4-ary
+one using the hole method — `node` is 16 bytes, so four children are exactly
+one cache line. Net ~12% off A\* and Dijkstra. The arity was left as a
+constant so each half could be measured separately, which was worth doing:
+**the hole method was ~10 points and the arity change only 2 to 3**, the
+opposite of what the cache-line argument predicted. Arity 8 was measured too,
+and is worse than 4.
+
+**Together the three rounds moved the capacity knee from ~1,200 to ~2,300 req/s.**
+At 2000 req/s the server now drops nothing, where originally it dropped 6,698.
+Details, the caveats, the floating-point subtlety that needed a deliberate
+safety margin, and one tempting number the docs deliberately *don't* quote are
+in [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
 
 ## Quickstart
 
