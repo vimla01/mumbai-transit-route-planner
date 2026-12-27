@@ -363,10 +363,17 @@ func TestRealNetworkAddressToAddress(t *testing.T) {
 		stats.AccessCandidates, stats.EgressCandidates, stats.AccessSearches, stats.WalkNodesSettled)
 }
 
-// TestTheWalkingBudgetOnlyRemovesAdvice is the claim the budget rests on: it
-// filters what we recommend without changing what the engine found. If the
-// fastest journey ever changed, the budget would be altering answers rather
-// than suppressing bad advice, and it would belong nowhere near the planner.
+// TestTheWalkingBudgetOnlyRemovesAdvice measures what the budget costs on the
+// real network: how often it removes an option, how often it has to give up,
+// and whether it ever leaves a reachable pair with nothing.
+//
+// It also asserts the fastest arrival is unchanged. That is NOT a guarantee of
+// the design -- if the fastest journey were the one with the unreasonable
+// walk, dropping it would be the budget working correctly, and
+// TestTheBudgetMayGiveUpSpeed pins that case down deliberately. It simply does
+// not happen anywhere on this feed, across 387 reachable pairs, so the
+// assertion is a tripwire: if it ever fires, check whether the new case is
+// legitimate before assuming a bug.
 func TestTheWalkingBudgetOnlyRemovesAdvice(t *testing.T) {
 	f := feedtest.LoadRealFeed(t)
 	g := feedtest.LoadRealWalkGraph(t)
@@ -414,7 +421,8 @@ func TestTheWalkingBudgetOnlyRemovesAdvice(t *testing.T) {
 			trimmed++
 		}
 		if best(on) != best(off) {
-			t.Errorf("%s -> %s at %s: fastest arrival moved %s -> %s",
+			t.Errorf("%s -> %s at %s: fastest arrival moved %s -> %s "+
+				"(not necessarily a bug -- see the comment on this test)",
 				f.StopIDs[o], f.StopIDs[d], depart, best(off), best(on))
 		}
 		// A walk over the budget may only survive when the budget was

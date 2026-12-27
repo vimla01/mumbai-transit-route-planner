@@ -394,6 +394,72 @@ def match_stations(
     return resolved, unresolved
 
 
+def match_metro_stations(
+    timetable_names: list[str],
+    osm: list[OsmStation],
+    aliases: dict[str, str],
+    manual_coords: dict[str, tuple[float, float]] | None = None,
+) -> tuple[dict[str, MatchResult], list[str], dict[str, list[str]]]:
+    """Resolve metro station names to coordinates.
+
+    Separate from `match_stations` because the evidence available is
+    different, not because the idea is. Suburban matching checks every result
+    against Mobond's own coordinate for the station and refuses a match more
+    than 400 m away; that table has almost no metro entries, so for metro
+    there is nothing to check against.
+
+    What replaces it:
+      * candidates are only OSM features tagged `station=subway`, which
+        cannot match a suburban station at all -- this is what keeps the
+        Line 3 Churchgate apart from the Western line Churchgate 443 m away;
+      * nodes that are the same station mapped twice are folded first;
+      * the caller checks that the line's consecutive spacing stays plausible.
+
+    Nothing is guessed. A name matching two nodes is returned as ambiguous
+    rather than resolved to whichever came first, and a name matching none is
+    returned unmatched.
+
+    Returns (resolved, unmatched, ambiguous). `resolved` values carry
+    `distance_from_reference_m = None`, because there is no reference.
+
+    THE BUILD AND THE REPORT CALL THIS SAME FUNCTION. A report that disagreed
+    with what the build does would be worse than no report.
+    """
+    manual_coords = manual_coords or {}
+    pool, _ = collapse_duplicate_nodes(subway_stations(osm))
+
+    by_key: dict[str, list[OsmStation]] = {}
+    for o in pool:
+        by_key.setdefault(normalise_metro(o.name), []).append(o)
+
+    resolved: dict[str, MatchResult] = {}
+    unmatched: list[str] = []
+    ambiguous: dict[str, list[str]] = {}
+
+    for name in timetable_names:
+        if name in manual_coords:
+            lat, lon = manual_coords[name]
+            resolved[name] = MatchResult(
+                timetable_name=name, lat=lat, lon=lon, source="manual")
+            continue
+        # load_aliases keys on normalise(), so look up with the same key: the
+        # raw name misses anything with punctuation, e.g. CHAKALA(JB NAGAR).
+        key = normalise_metro(aliases.get(normalise(name), name))
+        cands = by_key.get(key, [])
+        if len(cands) == 1:
+            o = cands[0]
+            resolved[name] = MatchResult(
+                timetable_name=name, lat=o.lat, lon=o.lon,
+                source="osm_metro_alias" if normalise(name) in aliases else "osm_metro",
+                osm_name=o.name,
+            )
+        elif len(cands) > 1:
+            ambiguous[name] = [f"{c.name} @ {c.lat:.5f},{c.lon:.5f}" for c in cands]
+        else:
+            unmatched.append(name)
+    return resolved, unmatched, ambiguous
+
+
 def suggest_aliases(
     unresolved: list[str],
     osm: list[OsmStation],

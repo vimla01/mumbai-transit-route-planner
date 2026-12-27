@@ -583,6 +583,13 @@ Measured on the shipped feed, 387 reachable pairs:
 | returned nothing | **0** |
 | fastest arrival changed | **0** |
 
+The last row is a measurement, not a guarantee. If the *fastest* journey were
+the one with the unreasonable walk, the budget would drop it and offer a
+slower one — which is the budget working, not failing. That simply does not
+occur anywhere on this feed; the long-walk options are always the ones with
+fewer changes and later arrivals. The case is pinned down by a separate test
+so the behaviour is a decision rather than an accident.
+
 The query that started this, `KHARGHAR → METRO_BANGUR_NAGAR`, now returns one
 journey whose longest walking transfer is 529 m. With `max_transfer_walk=0` the
 old options reappear — and they arrive at 11:33 and 13:33 against 10:50, which
@@ -843,20 +850,32 @@ the report, not a correctness mechanism — the structural checks are what make
 a match trustworthy. Tuning the scorer against twelve answers already known
 would make it look better without making it more reliable on the thirteenth.
 
-### 10.9 Not yet done
+### 10.9 Done, and what each step cost
 
-The three lines are not in the feed yet. Still outstanding:
+All three lines are in the feed. What the wiring actually required:
 
-- **Wiring `METRO_LINES` into `build_gtfs.py`**, with GTFS `route_type=1`
-  (subway) rather than `2` (rail).
-- **Interchange footpaths.** `ANDHERI` and `GHATKOPAR` are the only exact name
-  collisions with the suburban network and they are real interchanges —
-  separate stations needing walking transfers, never a merge. Phase 2 derives
-  those from the walk graph, which may need re-export to cover the Line 3
-  corridor south of Mahim.
-- **A metro oracle run.** The RAPTOR/TD-Dijkstra check should be re-run once
-  metro is in the feed; a network with two modes and real interchange is a
-  harder test than suburban rail alone.
+- **`METRO_LINES` wired into `build_gtfs.py`** with GTFS `route_type=1`
+  (subway) under a second agency. The trap was identity, not plumbing:
+  `stop_id_for("ANDHERI")` would have merged two stations 258 m apart on
+  different networks. Metro station keys are namespaced `M:` internally and
+  emitted as `METRO_ANDHERI`, so both keep the name "Andheri" and neither
+  inherits the other's trains.
+- **Interchange footpaths** fell out of the Phase 2 machinery once the walk
+  graph was re-exported for 191 stations: 106 cross-mode footpaths, with the
+  real interchanges at the top — Ghatkopar 134 m, Andheri 410 m, CSMT 516 m,
+  Churchgate 559 m. Nothing asserted that this had happened, so the first
+  metro build produced **zero** of them and routed each mode in isolation.
+  `build_gtfs.py` now fails with `metro_network_is_isolated` if no metro stop
+  has a footpath to a suburban one.
+- **The metro oracle run** passes: RAPTOR and TD-Dijkstra agree on 1,000 of
+  1,000 queries over the two-mode feed, 974 of them reachable. While the
+  networks were disconnected that figure was 440, which is how the isolation
+  was noticed — by luck rather than by design, hence the check above.
+
+Two things the second mode exposed that were not about metro at all: a
+walk-graph cache that recorded a failed download as a complete one
+(section 11), and a footpath closure whose cost is quadratic in the size of a
+connected component (section 8.3b).
 
 ---
 

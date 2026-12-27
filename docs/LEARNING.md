@@ -2209,6 +2209,12 @@ keeps every guarantee, and the filter runs on the journeys that come out:
 Measured: 33 of 387 pairs lost an over-budget option, 5 had the budget
 relaxed, **0 returned nothing, and 0 fastest arrivals changed**.
 
+That last one is a measurement, not a property. Were the fastest journey the
+one with the 5 km walk, the budget would drop it and offer a slower one —
+correctly. It just never happens on this feed, because the long-walk options
+are always the fewer-changes, later-arriving ones. Worth knowing which of your
+green assertions are guarantees and which are facts about your data.
+
 ## Likely interview questions
 
 **Tell me about a change you reverted.**

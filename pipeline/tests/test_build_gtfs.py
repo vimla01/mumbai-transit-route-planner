@@ -10,6 +10,7 @@ Two layers:
 """
 from __future__ import annotations
 
+import collections
 import csv
 import doctest
 import json
@@ -312,13 +313,47 @@ class RealDataGoldenTest(unittest.TestCase):
         self.assertTrue(self.report.ok, self.report.render())
 
     def test_station_count(self):
-        self.assertEqual(len(self.stops), 123)
+        # 123 suburban + 68 metro. Metro is 69 station slots across the three
+        # lines, but Marol Naka is on Lines 1 and 3 and is one station.
+        self.assertEqual(len(self.stops), 191)
+        by_mode = collections.Counter(r["lokal_mode"] for r in self.stops)
+        self.assertEqual(by_mode["suburban"], 123)
+        self.assertEqual(by_mode["metro"], 68)
+
+    def test_the_two_andheris_are_two_stops(self):
+        # A station NAME is not a station: the Western line Andheri and the
+        # Metro Line 1 Andheri are 258 m apart. Merging them would delete the
+        # walk between them on every journey that changes there.
+        andheris = [r for r in self.stops if r["stop_name"] == "Andheri"]
+        self.assertEqual(len(andheris), 2)
+        self.assertEqual({r["stop_id"] for r in andheris},
+                         {"ANDHERI", "METRO_ANDHERI"})
+        self.assertEqual({r["lokal_mode"] for r in andheris},
+                         {"suburban", "metro"})
+
+    def test_marol_naka_is_one_stop_on_two_metro_lines(self):
+        marol = [r for r in self.stops if r["stop_id"] == "METRO_MAROL_NAKA"]
+        self.assertEqual(len(marol), 1)
+        self.assertEqual(sorted(marol[0]["lokal_lines"].split("|")),
+                         ["MM1WD", "MM3WD"])
+
+    def test_metro_routes_are_subway_type_under_their_own_agency(self):
+        routes = read_rows(self.out / "routes.txt")
+        metro = [r for r in routes if r["route_type"] == "1"]
+        self.assertEqual(len(metro), 3)
+        for r in metro:
+            self.assertEqual(r["agency_id"], "MUMBAI-METRO")
+            self.assertEqual(r["lokal_is_suburban"], "0")
+        self.assertTrue(all(r["route_type"] == "2"
+                            for r in routes if r["route_type"] != "1"))
 
     def test_through_services_were_merged(self):
         counts = self.report.counts["trips"]
-        self.assertEqual(counts["trips_before_join"], 3328)
+        # 3328 suburban + 813 metro. Metro trains carry no train numbers, so
+        # none of them can be merged into a through service.
+        self.assertEqual(counts["trips_before_join"], 4141)
         self.assertEqual(counts["through_services_merged"], 186)
-        self.assertEqual(counts["trips_after_join"], 3142)
+        self.assertEqual(counts["trips_after_join"], 3955)
 
     def test_every_station_resolved_to_a_coordinate(self):
         self.assertEqual(len(self.stops), self.report.counts["match"]["stations_served_by_a_trip"])

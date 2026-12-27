@@ -49,32 +49,44 @@ class TestSubwayPool(unittest.TestCase):
             osm("Churchgate", 18.93149, 72.82694, station="subway"),
         ]
         resolved, unmatched, ambiguous = metro_report._resolve_line(
-            ["CHURCHGATE METRO"], N.subway_stations(everything), {}, {})
+            ["CHURCHGATE METRO"], everything, {}, {})
         self.assertEqual(unmatched, [])
         self.assertEqual(ambiguous, {})
         # The subway node, not the suburban one 443 m away.
         self.assertAlmostEqual(resolved["CHURCHGATE METRO"].lat, 18.93149)
+        self.assertEqual(resolved["CHURCHGATE METRO"].source, "osm_metro")
 
     def test_with_no_subway_node_it_reports_unmatched_rather_than_guessing(self):
         only_suburban = [osm("Churchgate", 18.93548, 72.82717)]
         resolved, unmatched, ambiguous = metro_report._resolve_line(
-            ["CHURCHGATE METRO"], N.subway_stations(only_suburban), {}, {})
+            ["CHURCHGATE METRO"], only_suburban, {}, {})
         self.assertEqual(resolved, {})
         self.assertEqual(unmatched, ["CHURCHGATE METRO"])
 
 
 class TestAmbiguity(unittest.TestCase):
-    def test_two_nodes_with_one_name_are_reported_not_picked(self):
+    def test_namesakes_too_far_apart_to_fold_are_reported_not_picked(self):
+        pool = [
+            osm("Kurla", 19.0650, 72.8790, station="subway"),
+            osm("Kurla", 19.1000, 72.9100, station="subway"),   # ~4.8 km away
+        ]
+        resolved, unmatched, ambiguous = metro_report._resolve_line(
+            ["KURLA"], pool, {}, {})
+        self.assertEqual(resolved, {})
+        self.assertEqual(unmatched, [])
+        self.assertIn("KURLA", ambiguous)
+        self.assertEqual(len(ambiguous["KURLA"]), 2)
+
+    def test_namesakes_close_enough_are_folded_into_one_station(self):
+        # Marol Naka: the Line 1 / Line 3 interchange, 103 m apart in OSM.
         pool = [
             osm("Marol Naka", 19.10850, 72.87858, station="subway"),
             osm("Marol Naka", 19.10815, 72.87949, station="subway"),
         ]
         resolved, unmatched, ambiguous = metro_report._resolve_line(
             ["MAROL NAKA"], pool, {}, {})
-        self.assertEqual(resolved, {})
-        self.assertEqual(unmatched, [])
-        self.assertIn("MAROL NAKA", ambiguous)
-        self.assertEqual(len(ambiguous["MAROL NAKA"]), 2)
+        self.assertEqual((unmatched, ambiguous), ([], {}))
+        self.assertIn("MAROL NAKA", resolved)
 
 
 class TestAliasesAndManualCoords(unittest.TestCase):
@@ -83,13 +95,16 @@ class TestAliasesAndManualCoords(unittest.TestCase):
         resolved, unmatched, _ = metro_report._resolve_line(
             ["GHATKOPAR"], pool, {"GHATKOPAR": "Ghatkopar L1"}, {})
         self.assertEqual(unmatched, [])
-        self.assertEqual(resolved["GHATKOPAR"].name, "Ghatkopar L1")
+        self.assertEqual(resolved["GHATKOPAR"].osm_name, "Ghatkopar L1")
+        self.assertEqual(resolved["GHATKOPAR"].source, "osm_metro_alias")
 
     def test_a_manual_coordinate_wins_over_matching(self):
         pool = [osm("Somewhere Else", 19.0, 72.9, station="subway")]
         resolved, _, _ = metro_report._resolve_line(
             ["BKC"], pool, {}, {"BKC": (19.0654, 72.8686)})
-        self.assertEqual(resolved["BKC"], (19.0654, 72.8686))
+        self.assertEqual((resolved["BKC"].lat, resolved["BKC"].lon),
+                         (19.0654, 72.8686))
+        self.assertEqual(resolved["BKC"].source, "manual")
 
 
 class TestSuggestions(unittest.TestCase):
@@ -182,7 +197,7 @@ class TestDuplicateNodeCollapsing(unittest.TestCase):
         self.assertEqual(len(out), 2)
         self.assertEqual(collapsed, [])
         # And they then surface as ambiguous rather than being picked.
-        _, _, ambiguous = metro_report._resolve_line(["CHURCHGATE"], out, {}, {})
+        _, _, ambiguous = metro_report._resolve_line(["CHURCHGATE"], pool, {}, {})
         self.assertIn("CHURCHGATE", ambiguous)
 
     def test_the_threshold_has_margin_over_real_station_spacing(self):
@@ -240,7 +255,8 @@ class TestAliasLookupKey(unittest.TestCase):
         resolved, unmatched, _ = metro_report._resolve_line(
             ["CHAKALA(JB NAGAR)"], pool, aliases, {})
         self.assertEqual(unmatched, [])
-        self.assertEqual(resolved["CHAKALA(JB NAGAR)"].name, "Chakala - J.B. Nagar")
+        self.assertEqual(resolved["CHAKALA(JB NAGAR)"].osm_name,
+                         "Chakala - J.B. Nagar")
 
 
 class TestShippedAliasFile(unittest.TestCase):
