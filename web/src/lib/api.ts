@@ -24,6 +24,8 @@ export interface Leg {
   /** Line code: W, C, H, T or U. */
   line?: string;
   service_class?: string;
+  /** "metro" or "suburban"; absent on walk legs. */
+  mode?: string;
   headsign?: string;
   air_conditioned?: boolean;
   /** Stations passed through without changing. */

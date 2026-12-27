@@ -186,6 +186,18 @@ function legTooltip(leg: Journey["legs"][number]): string {
     const d = leg.metres ? ` · ${metres(leg.metres)}` : "";
     return `Walk${d} · ${clock(leg.depart)}–${clock(leg.arrive)}`;
   }
-  const train = leg.train_number || leg.trip_id || "";
-  return `${lineName(leg.line)} ${leg.service_class ?? ""} ${train} · ${clock(leg.depart)}–${clock(leg.arrive)}`.trim();
+  // A metro trip has no train number, and falling back to trip_id would show
+  // the traveller an internal id like "MM3WD-44". Its headsign is the useful
+  // thing, and it is what the station signage actually says.
+  const detail =
+    leg.mode === "metro"
+      ? leg.headsign
+        ? `towards ${leg.headsign}`
+        : "metro"
+      : [leg.service_class, leg.train_number || leg.trip_id]
+          .filter(Boolean)
+          .join(" ");
+  return `${lineName(leg.line)} ${detail} · ${clock(leg.depart)}–${clock(leg.arrive)}`
+    .replace(/\s+/g, " ")
+    .trim();
 }

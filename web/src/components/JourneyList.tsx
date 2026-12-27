@@ -1,5 +1,5 @@
 import type { Journey, Leg } from "../lib/api";
-import { lineColour, lineName } from "../lib/lines";
+import { lineColour, lineName, textOn } from "../lib/lines";
 import { clock, duration, isNextDay, metres, stopLabel } from "../lib/format";
 
 interface Props {
@@ -62,7 +62,9 @@ export function JourneyList({ journeys, selected, onSelect }: Props) {
                     title={
                       leg.kind === "walk"
                         ? `Walk ${metres(leg.metres)}`
-                        : `${lineName(leg.line)} ${leg.service_class ?? ""}`
+                        : `${lineName(leg.line)} ${
+                            leg.mode === "metro" ? "metro" : leg.service_class ?? ""
+                          }`.trim()
                     }
                   />
                 ))}
@@ -98,7 +100,13 @@ function LegList({ legs }: { legs: Leg[] }) {
           ) : (
             <>
               <div className="leg-main">
-                <span className="leg-line" style={{ background: lineColour(leg.line) }}>
+                <span
+                  className="leg-line"
+                  style={{
+                    background: lineColour(leg.line),
+                    color: textOn(lineColour(leg.line)),
+                  }}
+                >
                   {lineName(leg.line)}
                 </span>
                 <span className="leg-where">
@@ -107,7 +115,7 @@ function LegList({ legs }: { legs: Leg[] }) {
                 </span>
               </div>
               <div className="leg-sub">
-                {leg.service_class}
+                {leg.mode === "metro" ? "Metro" : leg.service_class}
                 {leg.air_conditioned ? " · AC" : ""}
                 {leg.train_number ? ` · train ${leg.train_number}` : ""}
                 {leg.headsign ? ` · towards ${leg.headsign}` : ""}

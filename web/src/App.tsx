@@ -145,7 +145,9 @@ export default function App() {
           </p>
         )}
         {error && <div className="error">{error}</div>}
-        {note && journeys.length === 0 && <p className="hint">{note}</p>}
+        {/* Shown whether or not there are journeys: the walking-budget note
+            arrives WITH results, explaining why they break the budget. */}
+        {note && <p className="hint">{note}</p>}
 
         {journeys.length > 0 && (
           <JourneyList journeys={journeys} selected={selected} onSelect={setSelected} />
