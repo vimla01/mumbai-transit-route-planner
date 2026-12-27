@@ -145,9 +145,39 @@ test-pipeline: ## Run the pipeline test suite (offline)
 test-router: ## Run the Go engine tests, including the correctness oracle
 	cd $(ROUTER) && $(GO) test ./... -count=1
 
+.PHONY: test-strict
+test-strict: ## Like `test`, but a missing feed FAILS instead of skipping
+	$(PYTHON) -m unittest discover -s pipeline/tests -t .
+	cd $(ROUTER) && LOKAL_REQUIRE_REAL_FEED=1 $(GO) test ./... -count=1
+
+.PHONY: ci
+ci: ## Run locally what .github/workflows/ci.yml runs (no data needed)
+	$(MAKE) router-vet
+	cd $(ROUTER) && $(GO) mod tidy -diff
+	cd $(ROUTER) && $(GO) test ./... -count=1
+	cd $(ROUTER) && $(GO) test -race -count=1 \
+	  ./internal/api/ ./internal/plan/ ./internal/walk/ ./internal/spatial/
+	$(PYTHON) -m unittest discover -s pipeline/tests -t .
+	cd web && npm run build
+
+.PHONY: skips
+skips: ## List the tests that skip when the feed has not been built
+	@cd $(ROUTER) && $(GO) test ./... -count=1 -v 2>/dev/null \
+	  | grep -E '^[[:space:]]*--- SKIP' | sed 's/^ *--- SKIP: //' | sort -u
+
 .PHONY: oracle
 oracle: ## Run only the RAPTOR vs TD-Dijkstra correctness oracle, verbosely
 	cd $(ROUTER) && $(GO) test ./internal/oracle/ -count=1 -v
+
+.PHONY: docker
+docker: ## Build the engine image (the feed is mounted, never baked in)
+	docker build -t lokal:latest .
+
+.PHONY: docker-run
+docker-run: docker ## Run the image with data/gtfs mounted read-only on :8080
+	docker run --rm -p $(or $(PORT),8080):8080 \
+	  -v "$(CURDIR)/data/gtfs:/feed:ro" lokal:latest \
+	  -serve -feed /feed -addr :8080 -cors "$(CORS)"
 
 .PHONY: router-build
 router-build: ## Build the query CLI into router/bin/lokal

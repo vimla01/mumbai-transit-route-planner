@@ -1675,3 +1675,154 @@ scattered nodes and missing cache on most of them. Popping them faster has
 roughly run out; popping fewer of them — bidirectional search, contraction
 hierarchies — is the next real step, and it's a design change rather than an
 optimisation.
+
+---
+
+# Shipping it: Docker, CI, and a green badge that means something
+
+Seven phases and four optimisation rounds in, the gap was not an algorithm. It
+was that nothing proved the project builds anywhere but this laptop, and
+nothing checked it on push.
+
+## Concepts
+
+### The licensing constraint reaches all the way into CI
+
+`data/` is gitignored because the timetable derives from a proprietary source.
+That decision was made in Phase 1 for legal reasons, and it has a consequence
+nobody writes down at the time: **a CI runner has no feed**.
+
+So on a clean checkout, fifteen tests skip. Including this one:
+
+```
+--- SKIP: TestRaptorMatchesTimeDependentDijkstra
+```
+
+That is the correctness oracle — the single test the whole project leans on.
+And `go test ./...` prints `ok` for every package anyway. The only visible
+symptom is the run time: `oracle` goes from 0.892s to 0.038s, `walk` from
+2.879s to 0.097s. Nobody reads run times.
+
+**A badge that is green for the wrong reason is worse than no badge**, because
+it stops people looking. The same is true of a test suite that skips quietly:
+a skip is a decision not to check something, and decisions should be visible.
+
+### Two fixes, because one is not enough
+
+**Make the gap loud.** `LOKAL_REQUIRE_REAL_FEED=1` turns every
+"no feed, so skip" into "no feed, so fail". CI does not set it — CI genuinely
+has no feed — but `make test-strict` does, so a local run cannot silently lose
+the real-data tests either. And the CI job *lists* the skipped tests in its
+summary, so the reader is told what was not checked instead of inferring it.
+
+**Make CI able to check the thing that matters.** `feedtest.Synthetic` builds
+a network in code: 60 stops, 6 lines, 2,184 trips, 24 RAPTOR routes, express
+patterns that overtake the stopping ones, and walking transfers between stops
+that land near each other. It needs no data, so it always runs.
+
+It is deliberately *not* a model of Mumbai — nothing in it is a timetable and
+no number from it is ever quoted as one. It is shaped only to be hard for a
+router.
+
+### Generated fixtures have one rule you must not break
+
+RAPTOR assumes trips within a route do not overtake each other. A generator
+that emits random run times per trip violates that, and the oracle then fails
+on a **fixture** bug while looking exactly like a router bug — the worst
+possible failure mode for a correctness test.
+
+So every trip on a pattern shares one precomputed set of run times and is
+spaced by a fixed headway. Overtaking is then structurally impossible within a
+route, and it still happens *between* routes, because the express pattern is a
+different stop sequence and therefore a different RAPTOR route. That is the
+case worth testing, and it is legal.
+
+### A test that passes first time has told you nothing yet
+
+The generated oracle passed on the first run. That is not evidence; a test
+that cannot fail passes too. So, mutation testing — deliberately break RAPTOR
+and check the oracle notices:
+
+| mutation | caught? |
+|---|---|
+| ignore the change time when boarding | **yes** |
+| drop footpath relaxation entirely | **yes** |
+| skip the boarding stop in route scanning | **yes** |
+| never re-board an earlier trip | **yes** |
+| remove the target-pruning bound | **no** |
+
+The last one is the interesting row. It is **correct** that it was not caught:
+target pruning is an optimisation, so removing it makes the search do more
+work and return the same answers. An oracle that flagged it would be wrong.
+The same thing happened with the 4-ary heap, where changing `>=` to `>` was
+genuinely benign. **A mutation that survives is either a gap in the test or a
+mutation that changes nothing — and you have to work out which.**
+
+### Why the image does not contain the data
+
+A single-stage image with the feed baked in would be simpler to run and is not
+an option: distributing the image would distribute the licensed data. So the
+feed is a read-only mount, and an image started without one exits non-zero
+with a clear error.
+
+That is the same rule as everywhere else in this project — **missing data
+fails loudly, it is never filled in** — enforced one layer further out than
+usual.
+
+### Distroless, and what it costs
+
+The final stage is `distroless/static`: no shell, no package manager, no libc,
+9.1 MB, non-root. Nothing to pivot to if the process is compromised, and no
+CVEs to patch in utilities the engine never calls. It works because
+`CGO_ENABLED=0` makes a static binary with no dynamic linking at all.
+
+The price is real: `docker exec` into it gives you nothing. That is acceptable
+*here* specifically because the engine is one stateless process whose only
+state is a read-only feed — there is nothing inside to inspect that `/health`
+and the logs do not already show. On a service with local state the trade
+would go the other way.
+
+### A thing CI should refuse to do
+
+No benchmarks. A shared runner's timings are noise — different host, noisy
+neighbours, no thermal control — and this project has already been burned
+twice by benchmark artifacts that looked like results. `docs/BENCHMARKS.md`
+comes from `make bench` on a known machine or it does not get written.
+
+## Likely interview questions
+
+**Your CI can't run your most important test. Isn't that a design failure?**
+It is a consequence of a licensing decision I'd make again. What would be a
+failure is hiding it. So the oracle runs twice: once on the real feed, locally
+and in `make test-strict`, and once on a network generated in code, which CI
+runs on every push. The skipped tests are printed in the job summary, so the
+badge means "the generated oracle agreed on 1,000 queries", not "nothing
+broke".
+
+**How do you know the generated oracle is worth anything?**
+I broke RAPTOR four different ways and it caught all four. A fifth mutation —
+deleting the target-pruning bound — it didn't catch, which is correct, because
+pruning changes how much work the search does and not what it returns.
+
+**Why not commit a small real feed as a fixture?**
+Because any subset of the real feed is still derived from the proprietary
+source; "small" isn't a licence. Generated data has no such problem, and for
+this purpose it's sufficient: the oracle tests whether two algorithms agree,
+and that question doesn't need the data to be true, only to be hard.
+
+**What's in your Docker image?**
+One static Go binary on distroless/static, 9.1 MB, non-root. Not the feed —
+that's a read-only mount, because baking it in would mean distributing
+licensed data. An image with no feed mounted exits non-zero rather than
+serving anything.
+
+**Why no benchmarks in CI?**
+Because I'd have to believe the numbers. Shared runners vary by host and
+neighbour, and I've already had two benchmark results on this project turn out
+to be thermal artifacts rather than findings. Numbers come from `make bench`
+on a machine whose specs are written down in BENCHMARKS.md.
+
+**Your `go.mod` had chi marked `// indirect`.**
+It did, and `go mod tidy -diff` now runs in CI so it can't drift again. It was
+harmless, but it's exactly the class of thing that is invisible until a tool
+checks for it.

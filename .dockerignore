@@ -1,0 +1,19 @@
+# Keep the build context small and, more importantly, keep data out of it.
+#
+# The build context is uploaded to the daemon before the Dockerfile runs, so
+# anything listed in COPY is not the only thing that travels. data/ holds the
+# licensed feed and multi-hundred-megabyte OSM downloads; neither belongs in a
+# build, and excluding it here is a second line of defence behind .gitignore.
+
+data/
+.venv/
+web/node_modules/
+web/dist/
+router/bin/
+load/
+docs/
+*.md
+.git/
+.github/
+__pycache__/
+*.pyc

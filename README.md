@@ -1,5 +1,7 @@
 # Lokal — Mumbai Transit Route Planner
 
+[![CI](https://github.com/vimla01/mumbai-transit-route-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/vimla01/mumbai-transit-route-planner/actions/workflows/ci.yml)
+
 A multimodal public-transport route planner for Mumbai, with the data pipeline
 and the routing algorithms built from scratch. No Google Maps Directions API.
 
@@ -24,6 +26,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | 7 | React + Leaflet frontend | **done** |
 | — | Independent GTFS validation | **done** |
 | — | Load testing (k6) | **done** |
+| — | Docker image + GitHub Actions CI | **done** |
 
 ## What Phase 1 produces
 
@@ -289,6 +292,8 @@ make k6         # download the pinned k6 load-test tool
 make load       # load test the API at 200 req/s (fails on a threshold breach)
 make load-ramp  # climb the offered rate until something gives
 make profile    # capture pprof profiles while under load
+make ci         # everything CI runs, locally, with no data needed
+make docker-run # build the image and serve with data/gtfs mounted read-only
 ```
 
 Phase 1 needs no dependencies and Phase 3 needs only Go 1.24+.
@@ -324,6 +329,51 @@ Reading guide:
   concurrent load, how it was measured, and the one result I can't yet explain
 - [docs/LEARNING.md](docs/LEARNING.md) — the concepts, and the interview
   questions this phase should prepare you to answer
+
+## Running it in Docker
+
+```bash
+make docker-run                 # or:
+docker build -t lokal .
+docker run --rm -p 8080:8080 -v "$PWD/data/gtfs:/feed:ro" lokal
+```
+
+9.1 MB, distroless, non-root, static binary. The **feed is not in the image**
+and will not be — it is derived from a proprietary source, so it is mounted at
+run time and an image started without it exits non-zero with a clear error
+rather than serving something made up. Inside the container, `make door`'s
+query returns the same answer with the same work counters as it does on the
+host: 2 + 3 candidate stations, 7 A\* searches, 4,757 walk nodes settled, 596
+routes scanned.
+
+## Continuous integration
+
+Four jobs on every push: the Go engine (gofmt, vet, `go mod tidy -diff`,
+tests, race detector), the Python pipeline, the frontend type-check and
+build, and the Docker image.
+
+The interesting part is what CI *cannot* do. `data/` is gitignored for
+licensing reasons, so a runner starts with no feed — and **fifteen tests skip,
+including the RAPTOR vs TD-Dijkstra oracle**, while `go test ./...` still
+prints `ok` for every package. A badge like that is worse than none.
+
+Two things make it honest:
+
+- The oracle also runs over a **network generated in code** — 60 stops, 2,184
+  trips, 24 RAPTOR routes, with express patterns that overtake the stopping
+  ones and walking transfers between nearby stops. 1,000 seeded queries, 992
+  reachable, and RAPTOR and TD-Dijkstra must agree on every one. A mutation
+  test confirmed it bites: ignoring the change time, dropping footpath
+  relaxation, an off-by-one in route scanning and a missed re-boarding were
+  all caught. (Removing the target-pruning bound was *not* caught — correctly,
+  since pruning changes work rather than answers.)
+- Every test that skipped for want of the feed is **listed in the job
+  summary**, and `LOKAL_REQUIRE_REAL_FEED=1` turns those skips into failures
+  for a local `make test-strict`.
+
+CI deliberately runs **no benchmarks**. A shared runner's timings would be
+noise, and `docs/BENCHMARKS.md` only ever comes from `make bench` on a known
+machine.
 
 ## Data and licensing
 
