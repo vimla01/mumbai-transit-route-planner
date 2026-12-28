@@ -2251,3 +2251,146 @@ returned nothing — late-evening journeys from Vidhan Bhavan where the metro
 has stopped and the only way out genuinely is a 2.8 km walk. Returning "no
 route" for somewhere you can actually get to is a worse answer than a long
 walk, so the budget yields and the response says it yielded.
+
+---
+
+# The batch polygon that lost a lobe
+
+Full write-up: `docs/DATA_SOURCES.md` §12.
+
+## Concepts
+
+### A validation gate can only see what it is standing in front of
+
+The walk-graph build had a gate already: every station must have street within
+400 m of it. It ran on the *merged* graph, after all sixteen batches were
+composed. Two stations failed it, and a third — Manasarovar — did not, because
+a neighbouring batch happened to cover the hole its own batch had left.
+
+That third station is the lesson. The end-to-end gate was not weak, it was
+*structurally unable* to see per-batch truncation: merging is exactly the step
+that hides it. Moving the same check one level down, to each batch against the
+stations it was fetched for, found a silent defect that no amount of
+tightening the final gate could have found.
+
+### Check the result, not the recipe
+
+The bug was that Shapely reports a two-lobed union as a single `Polygon` —
+correctly, since a 100 m neck does connect them — so the code that splits
+MultiPolygons had nothing to split, and osmnx returned one lobe.
+
+There were two fixes available:
+
+| | What it assumes |
+|---|---|
+| Split on narrow necks, or request the convex hull | that I can predict which shapes osmnx mishandles |
+| Check each station has street near it; re-fetch the ones that don't | nothing |
+
+The first is a guess dressed as a fix, and the shape of the next bug would be
+different. The second measures the one property the download exists to
+provide. A circle around a single station has no second lobe to lose, so the
+repair cannot fail the same way the thing it is repairing did.
+
+### Provenance is not proof
+
+The previous bug in this file (§11) was fixed by making the cache record *how*
+it was produced: format version, parts requested, parts fetched. That was the
+right fix for that bug.
+
+It was no help at all here. Batch 11's marker said "format 3, 2 of 2 parts
+fetched" and every word was true. The download succeeded; it just came back
+short. No record of provenance can catch a defect that occurs *inside* a
+successful request.
+
+The practical consequence: because the new check asks about the result and not
+about the code that produced it, it is valid on a cached batch too — so
+`CACHE_FORMAT_VERSION` did **not** get bumped. Bumping it would have
+invalidated all sixteen batches and re-downloaded the region to fix one of
+them, and would still not have proved anything the check doesn't prove on its
+own.
+
+### "Nothing there" and "couldn't look", again
+
+The same distinction from §11 came back in a new place. When a station's own
+buffer is re-fetched:
+
+- **unreachable** — Overpass could not be asked. A hole. Blocks the stamp, so
+  the batch is re-downloaded next run.
+- **empty** — Overpass answered and there is genuinely no walkable way in that
+  circle. A fact about Mumbai. Does *not* block the stamp, because blocking
+  would re-download the batch for ever and the answer would never change.
+
+Getting this backwards does not corrupt data; it builds a cache that can never
+settle. That is a different failure mode from §11's and it needed its own
+test, because the first mutation run showed the two branches were
+indistinguishable to everything I had written.
+
+### The mutant that needed a mixed outcome
+
+Eleven of twelve mutations were caught on the first run. The survivor removed
+an early `return` so that a batch whose repair *partly* succeeded got written
+back to disk anyway.
+
+My tests had an all-succeed case and an all-fail case. In both, the mutant
+behaves identically to the original: if everything repairs there is no error
+to return early on, and if nothing repairs the graph never changed so there is
+nothing to write. Only a case where *some* stations repair and one does not
+separates them — and that is the dangerous case, because the graph in memory
+really is better than the file, which is what makes writing it back tempting.
+
+Lesson: a test suite made of pure successes and pure failures can miss the
+branch that only exists for partial ones.
+
+## Likely interview questions
+
+**Your pipeline had a validation gate and it still shipped bad data. How?**
+The gate ran after merging sixteen download batches. One batch stopped 1.5 km
+short of two stations, and the gate caught those — but a third truncated
+station passed, because a neighbouring batch's area happened to overlap it.
+Merging hides per-batch defects by construction, so I added the same check per
+batch, against the stations that batch was fetched for.
+
+**What was the actual bug?**
+A batch's download area is the union of circular buffers around its stations.
+When two clusters of stations are far apart, that union is a dumbbell. Shapely
+reports it as a single Polygon — accurately, since the lobes touch — so my
+MultiPolygon-splitting code saw nothing to split, and osmnx returned one lobe.
+Same polygon's convex hull returned all of it.
+
+**How did you rule out everything else first?**
+A point query at Mumbra returned 205 nodes with street 24 m away, so the data
+existed. Re-fetching with the HTTP cache disabled was byte-identical, so it
+wasn't a stale cache. The geometry was valid and simple, and the area was well
+under the subdivision threshold. That left the shape itself, which the convex
+hull experiment confirmed.
+
+**Why not just fix the polygon?**
+Because splitting on narrow necks, or using the hull, is a prediction about
+which shapes the library mishandles — and I'd just been burned by a prediction
+like that. Checking that each station has street near it, and re-fetching the
+ones that don't, assumes nothing. A single-station buffer is a circle, so the
+repair can't fail the way the original did.
+
+**You bumped the cache format version for the previous bug. Why not this one?**
+Because provenance couldn't have caught this one. The marker said "2 of 2
+parts fetched" and that was true — the request succeeded and came back short.
+Since the new check is about the result rather than about which code produced
+it, it's valid on a cached batch, so it runs on every batch every run. Bumping
+the version would have re-downloaded the whole region to fix one batch and
+proved nothing extra.
+
+**What did the fix actually buy, in numbers?**
+The walk graph went from reaching 189 of 191 stations to all 191, and the
+door-to-door benchmark from answering 88 of 100 queries to 90. Those two
+queries weren't slow or wrong — they returned nothing, because the station
+nearest the origin had been dropped from the walking network. The feed itself
+didn't change at all: same 362 footpaths, same oracle agreement on 1000/1000
+queries. It was a coverage bug, and it only showed up in coverage numbers.
+
+**Which mutation survived, and what did it teach you?**
+The one that writes a partly-repaired batch back to disk. My tests covered
+"everything repaired" and "nothing repaired", and the mutant is
+indistinguishable from the original in both. It only differs when some
+stations repair and one doesn't — which is precisely the case where the
+in-memory graph looks better than the file and writing it back caches a hole
+under a marker that claims to be current.

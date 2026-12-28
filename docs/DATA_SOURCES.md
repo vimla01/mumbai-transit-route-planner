@@ -976,3 +976,156 @@ unfounded, and because caches are trusted by construction it is unfounded
 *permanently*. The project rule — *missing data must fail loudly* — was being
 honoured at the feed level and quietly broken one layer below it, where a
 missing download was recorded as a successful one.
+
+## 12. The batch polygon that lost a lobe (found after §11 was fixed)
+
+With §11's cache bug fixed and every batch honestly stamped, `make walkgraph`
+still failed, every run, on two stations:
+
+```
+--- 2 ERROR(S) -- build failed ---
+    station_far_from_walk_network                       2
+      · DIVA_JN is 3368 m from the nearest kept walk node
+      · MUMBRA is 1455 m from the nearest kept walk node
+```
+
+### 12.1 What it was not
+
+Both stations are in batch 11, and batch 11's marker was *correct*: format 3,
+**2 of 2 parts fetched**, 5,794 nodes. The §11 machinery had nothing to
+complain about, and it was right not to.
+
+| Suspected | Checked by | Result |
+|---|---|---|
+| Missing OSM data | `ox.graph_from_point((19.18994,73.02308), dist=1500)` | 205 nodes, nearest **24 m**. The data is there. |
+| Stale osmnx response cache | re-fetch with `ox.settings.use_cache = False` | byte-identical result. Not the cache. |
+| Invalid geometry | `is_valid`, `exterior.is_simple` | both `True`, 199 vertices, 0 interiors |
+| Area over the query limit | 29.3 km² vs `max_query_area_size` 2.5e9 | no subdivision was due |
+
+The raw `batch_11.graphml` spans longitude 72.8165..**73.0097**. Mumbra is at
+73.02308 and Diva at 73.04142 — the download stopped dead, 1.5 km short,
+without an error.
+
+### 12.2 Root cause: Shapely says "one polygon", osmnx returns one lobe
+
+A batch's download area is the union of circular buffers around its stations.
+Batch 11's five stations form two clusters — Thane/Kalva/Digha Gaon in the
+west, Mumbra/Diva in the east — whose buffers overlap by roughly 100 m.
+
+Shapely reports that union as a **single `Polygon`**, because it is: the two
+lobes are connected, through a neck about 100 m wide. `polygon_parts` looks
+for a `MultiPolygon` to split and sees nothing to do, so one request goes out
+for a dumbbell-shaped area, and osmnx returns the western lobe alone — exactly
+the failure its own comment documents for MultiPolygons, one level subtler.
+
+The experiment that settled it, on the identical polygon:
+
+| Request | Nodes | Longitude reached | Mumbra | Diva |
+|---|---|---|---|---|
+| the part as built | 2,457 | 73.0097 | 1,456 m | 3,368 m |
+| `buffer(0)`-cleaned | 2,457 | 73.0097 | 1,456 m | 3,368 m |
+| **its convex hull** | **3,339** | **73.0562** | **24 m** | **59 m** |
+| one station's own buffer | 225 | — | 24 m | — |
+
+Same geometry library, same osmnx, same Overpass; only the shape's waist
+differs. The data was never missing.
+
+### 12.3 The fix: check the result, not the recipe
+
+The tempting fix is to make the polygon better — split on narrow necks, or
+request the convex hull. Both are guesses about which shapes osmnx will
+mishandle, and §11 is a standing reminder of what guessing costs.
+
+`repair_station_coverage` does not look at the shape at all. It measures the
+one property the download exists to provide — **street near each station** —
+and when a station is missed, re-fetches that station's own buffer. A
+single-station buffer is a circle, which has no second lobe to lose.
+
+Two consequences follow from the check being about the *result*:
+
+- **No cache format bump.** Provenance could never have caught this: the
+  marker said 2 of 2 and meant it. A check that does not care which code wrote
+  the file does not need a version to tell versions apart — so the check runs
+  on cached batches too, and `CACHE_FORMAT_VERSION` stayed at 3 rather than
+  invalidating all sixteen batches to repair one.
+- **A failed re-fetch and an empty one are different.** An unreachable buffer
+  is a hole and blocks the stamp (§11's lesson). An *empty* buffer — Overpass
+  answered, there is genuinely no walkable way in that circle — is a fact
+  about Mumbai, and blocking on it would re-download the batch for ever
+  without the answer ever changing.
+
+### 12.4 Result
+
+```
+stations                                          191
+stations_with_walk_network                        191     (was 189)
+repaired_caches_rewritten                           2
+station_buffers_refetched                           3
+exported_nodes                                 71,855     (was 71,199)
+exported_edges                                190,548     (was 188,980)
+No errors. Feed is valid by our own checks.
+```
+
+Three stations were repaired, not two. **MANASAROVAR**, in batch 04, had the
+same truncation and had never shown up as an error: after all sixteen batches
+were merged, a neighbouring batch happened to cover it. Its own batch had
+missed it, the final gate could not see that, and nothing would have — the
+per-batch check found a silent truncation that the end-to-end gate is
+structurally unable to detect.
+
+The downstream *feed* is unchanged: still 152 direct footpaths and 362 after
+closure, longest still 7,183 m, and the oracle still agrees on 1000/1000
+queries. This fixed coverage, not routing.
+
+What it changed is who can be routed. From `docs/BENCHMARKS.md`, regenerated
+on the repaired graph:
+
+| | before | after |
+|---|---|---|
+| Walk graph reaches | 189 of 191 stations | **191 of 191** |
+| Door-to-door sample answered | 88 of 100 | **90 of 100** |
+| `/health` `stops_with_walk_access` | 189 | **191** |
+
+Two of the twelve unanswered door-to-door queries were not hard problems; the
+origin simply had no walkable path to any station, because the station nearest
+it had been left out of the walk network. A query from a street corner 567 m
+from Mumbra now returns a journey:
+
+```
+option 2: depart 09:00:00, arrive 10:32:40 (1h32m, 1 transfer, 11m walking)
+    walk  7m  origin -> MUMBRA (567 m)
+    train 48m  MUMBRA 09:11:00 -> DADAR 09:59:00  [96618 Csmt, slow, AC]
+    train 17m  DADAR 10:12:00 -> CHURCHGATE 10:29:00  [94026 Churchgate, fast, AC]
+    walk  3m  CHURCHGATE -> destination (274 m)
+```
+
+Before the repair the nearest walk node to Mumbra was 1,456 m away and the
+station was dropped from the network entirely, so this query had no answer at
+all — not a slow one, none.
+
+### 12.5 Proving the tests can fail
+
+`pipeline/tests/test_walkgraph_cache.py` grew from 11 to 27 tests. Twelve
+deliberate regressions, all caught:
+
+| Mutation | Caught by |
+|---|---|
+| `uncovered_stations`: `>` becomes `<` | `test_the_lobe_that_batch_eleven_lost` |
+| `uncovered_stations`: `min` becomes `max` | `test_the_nearest_node_decides_not_the_first` |
+| a graph with no nodes misses nothing | `test_a_graph_with_no_nodes_misses_every_station` |
+| the coverage check is skipped entirely | `test_each_uncovered_station_gets_its_own_fetch` |
+| only the first missed station is re-fetched | `test_each_uncovered_station_gets_its_own_fetch` |
+| an unreachable re-fetch is not counted | `test_an_unreachable_repair_is_counted_so_the_batch_is_not_stamped` |
+| an *empty* re-fetch counted as unreachable | `test_an_empty_own_buffer_is_not_an_unreachable_one` |
+| a station that stays uncovered goes unreported | `test_a_station_that_stays_uncovered_does_not_block_the_stamp` |
+| cached batches skip the coverage check | `test_a_truncated_cache_is_repaired_and_written_back` |
+| a repair is never written back to disk | `test_a_truncated_cache_is_repaired_and_written_back` |
+| a repair re-invents the part counts as 1/1 | `test_a_truncated_cache_is_repaired_and_written_back` |
+| a **partly** repaired cache is written back anyway | `test_a_partly_repaired_cache_is_not_written_back` |
+
+The last one is the subtle one, and it survived the first round of mutation
+testing. If three stations are missed and two repair, the graph in memory is
+better than the file on disk — but writing it back under a marker that still
+says "current" caches a hole, which is §11 again with a nicer cause. It took
+a test with a *mixed* outcome to pin down; a test where everything fails and
+a test where everything succeeds both pass either way.
