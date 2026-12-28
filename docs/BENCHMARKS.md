@@ -25,12 +25,12 @@ data and queries described here; nothing is quoted from a paper.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 140.5 us | 195.8 us | 1.39x |
-| p95 | 226.5 us | 483.3 us | 2.13x |
-| p99 | 283.2 us | 552.5 us | 1.95x |
-| mean | 135.6 us | 225.4 us | 1.66x |
-| min | 3.4 us | 37.9 us | |
-| max | 626.9 us | 830.9 us | |
+| median | 146.2 us | 195.2 us | 1.34x |
+| p95 | 227.6 us | 482.9 us | 2.12x |
+| p99 | 278.4 us | 564.2 us | 2.03x |
+| mean | 137.8 us | 228.0 us | 1.65x |
+| min | 3.5 us | 38.4 us | |
+| max | 354.3 us | 824.6 us | |
 
 Work done per query:
 
@@ -46,9 +46,9 @@ Work done per query:
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 136562 | 818 | 9 |
-| RAPTOR (fresh searcher per query) | 223588 | 59215 | 56 |
-| TD-Dijkstra (pooled searcher) | 239752 | 7 | 0 |
+| RAPTOR (pooled searcher) | 129351 | 818 | 9 |
+| RAPTOR (fresh searcher per query) | 253309 | 59215 | 56 |
+| TD-Dijkstra (pooled searcher) | 216055 | 6 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
 a `sync.Pool`: reusing one turns 56 allocations per query into 9.
@@ -62,16 +62,16 @@ algorithms rather than two libraries' calling conventions.
 
 ## A* vs Dijkstra on the walking network
 
-71199 nodes, 188980 directed edges. 256 seeded random node pairs at least 500 m apart; 74 are connected and timed, 182 lie in different components and are excluded.
+71855 nodes, 190548 directed edges. 256 seeded random node pairs at least 500 m apart; 72 are connected and timed, 184 lie in different components and are excluded.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 399.2 us | 1255.5 us | 3.15x |
-| p95 | 1746.0 us | 3179.7 us | 1.82x |
-| mean | 618.0 us | 1415.0 us | 2.29x |
-| nodes settled | 4768 | 14722 | 3.09x |
+| median | 455.8 us | 1403.0 us | 3.08x |
+| p95 | 1964.4 us | 3118.0 us | 1.59x |
+| mean | 745.1 us | 1526.6 us | 2.05x |
+| nodes settled | 5668 | 16636 | 2.94x |
 
-**Distances identical on 74 of 74 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
+**Distances identical on 72 of 72 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
 agreement is the evidence for that, not an assumption.
 
 > A* is faster at every percentile AND settles fewer nodes, so the
@@ -80,16 +80,16 @@ agreement is the evidence for that, not an assumption.
 
 ## Door-to-door planning
 
-100 jittered coordinate pairs near real stations, 09:00 on a weekday. 88 returned a journey; 4 were outside the walking network. The walk graph reaches 189 of 191 stations.
+100 jittered coordinate pairs near real stations, 09:00 on a weekday. 90 returned a journey; 2 were outside the walking network. The walk graph reaches 191 of 191 stations.
 
 | | |
 |---|---|
-| median | 1124.1 us |
-| p95 | 4905.6 us |
-| p99 | 5405.3 us |
-| max | 5597.7 us |
-| walk nodes settled per plan | 3351 |
-| RAPTOR routes scanned per plan | 737 |
+| median | 992.1 us |
+| p95 | 4527.9 us |
+| p99 | 5069.6 us |
+| max | 5090.2 us |
+| walk nodes settled per plan | 3283 |
+| RAPTOR routes scanned per plan | 740 |
 
 A plan is several A* searches plus one multi-source RAPTOR run, so it
 costs more than a bare stop-to-stop query -- that is the price of
