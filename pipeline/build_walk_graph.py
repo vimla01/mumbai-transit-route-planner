@@ -76,6 +76,18 @@ BATCH_SIZE = 12
 #:       node, permanently, because the cache was never reconsidered.)
 #:   3 - records how many parts were requested and how many were fetched, and
 #:       refuses to stamp a batch whose parts did not all succeed
+#:
+#: A third bug was found after format 3 and did NOT get a version of its own:
+#: a part can succeed and still come back short. Shapely reports a union of
+#: overlapping buffers as ONE polygon, so a two-lobed shape joined through a
+#: narrow neck never reached polygon_parts, and osmnx returned a single lobe.
+#: Batch 11 cached 2 of 2 parts, honestly, and still stopped 1.5 km short of
+#: Mumbra. Bumping the version would have invalidated all sixteen batches and
+#: re-downloaded the region to fix one of them -- and would still have been
+#: provenance, not proof. `repair_station_coverage` instead checks every batch
+#: against the thing it is FOR, cached or freshly fetched, on every run. A
+#: check that does not care which code wrote the file needs no version to tell
+#: it apart.
 CACHE_FORMAT_VERSION = 3
 
 #: Attempts per polygon part before giving up. Overpass is a free, shared,
@@ -191,6 +203,17 @@ def write_marker(
     marker_path(index).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
 
+def stored_part_counts(index: int) -> tuple[int, int]:
+    """(parts_requested, parts_fetched) from an existing marker.
+
+    Used when a cached batch is repaired and re-stamped: the repair says
+    nothing about how many polygon parts the original download got, so those
+    numbers are carried over rather than re-invented.
+    """
+    stored = json.loads(marker_path(index).read_text(encoding="utf-8"))
+    return int(stored["parts_requested"]), int(stored["parts_fetched"])
+
+
 def is_empty_response(exc: BaseException) -> bool:
     """Did Overpass answer and have nothing, or did it not answer?
 
@@ -232,8 +255,13 @@ def polygon_area_km2(stations: list[Station], buffer_m: float) -> float:
     return points.to_crs(METRIC_CRS).buffer(buffer_m).union_all().area / 1e6
 
 
-def fetch_part(ox, part, batch_index: int, part_index: int, report):
+def fetch_part(ox, part, batch_index: int, part_label, report):
     """Download one polygon part, retrying transport failures.
+
+    part_label only names the request in reports. It is whatever
+    identifies the shape being asked for -- a part number for a
+    polygon part, a stop id for a single-station repair buffer --
+    so a reader of the report can tell the two apart.
 
     Returns (graph, None) on success, or (None, reason) where reason is
     "empty" when Overpass answered with no walkable way -- a complete answer
@@ -254,25 +282,175 @@ def fetch_part(ox, part, batch_index: int, part_index: int, report):
                 report.warn(
                     "walkgraph",
                     "polygon_part_empty",
-                    f"batch {batch_index:02d} part {part_index}: no walkable "
+                    f"batch {batch_index:02d} part {part_label}: no walkable "
                     f"way in this polygon ({type(exc).__name__})",
                 )
                 return None, "empty"
             if attempt < PART_FETCH_ATTEMPTS:
                 wait = PART_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
                 log.warning(
-                    "batch %02d part %d: %s; retrying in %.0fs (%d/%d)",
-                    batch_index, part_index, type(exc).__name__, wait,
+                    "batch %02d part %s: %s; retrying in %.0fs (%d/%d)",
+                    batch_index, part_label, type(exc).__name__, wait,
                     attempt, PART_FETCH_ATTEMPTS,
                 )
                 time.sleep(wait)
     report.error(
         "walkgraph",
         "polygon_part_unreachable",
-        f"batch {batch_index:02d} part {part_index}: "
+        f"batch {batch_index:02d} part {part_label}: "
         f"{type(last).__name__}: {last}",
     )
     return None, "unreachable"
+
+
+def uncovered_stations(graph, batch: list[Station], max_m: float) -> list[Station]:
+    """Stations in this batch with no walkable node within max_m.
+
+    Used to check a downloaded batch against the only thing we actually need
+    from it: that every station it was fetched FOR has street near it.
+    """
+    coords = [(d["y"], d["x"]) for _, d in graph.nodes(data=True)]
+    if not coords:
+        return list(batch)
+    out = []
+    for st in batch:
+        if min(haversine_m(st.pos, c) for c in coords) > max_m:
+            out.append(st)
+    return out
+
+
+def refetch_for_station(ox, st: Station, buffer_m: float, batch_index: int,
+                        report):
+    """Fetch one station's own buffer, for a station its batch polygon missed.
+
+    WHY THIS EXISTS: a batch's area is the union of its stations' buffers, and
+    Shapely will report that union as a SINGLE polygon whenever two lobes
+    overlap at all -- even by 100 m. `polygon_parts` therefore sees nothing to
+    split, and osmnx returns only one lobe, exactly as it does for a
+    MultiPolygon. Batch 11 was the case that showed it: the union of Thane,
+    Kalva, Digha Gaon, Mumbra and Diva is one polygon joined through a ~100 m
+    neck, and the download stopped dead at longitude 73.0097. Mumbra and Diva
+    were reported 1,456 m and 3,368 m from the nearest walkable node while
+    OpenStreetMap had street 24 m and 59 m away. Asking for the same polygon's
+    convex hull returned all of it, which is how the polygon -- not the data --
+    was identified as the problem.
+
+    Rather than guess at which shapes osmnx will mishandle, the batch is
+    checked against what it was for and any station it missed is fetched on
+    its own. A single-station buffer is a circle, which has no lobes to lose.
+
+    Returns (graph, reason) with the same meaning as fetch_part: "empty" is a
+    complete answer -- this station really has no walkable way near it -- and
+    "unreachable" is a hole the caller must not cache.
+    """
+    poly = buffer_polygon([st], buffer_m)
+    g, why_not = fetch_part(ox, poly, batch_index, f"{st.stop_id} buffer", report)
+    if g is None and why_not == "unreachable":
+        report.error(
+            "walkgraph",
+            "station_refetch_unreachable",
+            f"{st.stop_id}: its batch polygon returned no street near it and "
+            "its own buffer could not be fetched either",
+        )
+    return g, why_not
+
+
+def repair_station_coverage(ox, graph, batch: list[Station], buffer_m: float,
+                            batch_index: int, report):
+    """Make sure every station in this batch has street near it, or say why not.
+
+    Returns (graph, unreachable) where unreachable counts the repairs that
+    could not be downloaded at all. A non-zero count means the batch has a
+    hole in it and must not be stamped as current.
+
+    WHY THIS RUNS ON CACHED BATCHES TOO: the batch 11 truncation was invisible
+    on disk and invisible in the marker, which said 2 of 2 parts and meant it.
+    No record of how a cache was produced could have caught it, so this does
+    not ask. It measures the one property the download exists to provide --
+    street near each station -- and measures it every run, whether the graph
+    came off disk or off Overpass.
+    """
+    missed = uncovered_stations(graph, batch, STATION_SNAP_MAX_M)
+    if not missed:
+        return graph, 0
+
+    unreachable = 0
+    for st in missed:
+        report.warn(
+            "walkgraph",
+            "station_missing_from_batch_polygon",
+            f"{st.stop_id}: batch {batch_index:02d}'s graph has no street "
+            f"within {STATION_SNAP_MAX_M:.0f} m; fetching its own buffer",
+        )
+        extra, why_not = refetch_for_station(ox, st, buffer_m, batch_index, report)
+        if extra is not None:
+            graph = nx_compose(graph, extra)
+            report.count("walkgraph", "station_buffers_refetched")
+        elif why_not == "unreachable":
+            unreachable += 1
+
+    still = uncovered_stations(graph, batch, STATION_SNAP_MAX_M)
+    log.info("batch %02d: repaired %d of %d uncovered station(s); now %d nodes",
+             batch_index, len(missed) - len(still), len(missed),
+             graph.number_of_nodes())
+    # A station still far from street AFTER its own circular buffer came back
+    # is a fact about Mumbai, not a hole in the download, so it does not block
+    # the stamp. The final coverage gate decides whether that fact is
+    # acceptable; blocking here would re-download the batch on every run for
+    # ever without the answer ever changing.
+    for st in still:
+        report.warn(
+            "walkgraph",
+            "station_not_repaired",
+            f"{st.stop_id}: still no street within "
+            f"{STATION_SNAP_MAX_M:.0f} m after fetching its own buffer",
+        )
+    return graph, unreachable
+
+
+def load_cached_batch(ox, cache: Path, index: int, batch: list[Station],
+                      buffer_m: float, report):
+    """Load a batch off disk and hold it to the same standard as a fresh one.
+
+    A cache is a claim, and this one has lied twice (see CACHE_FORMAT_VERSION).
+    Loading is therefore not a shortcut past the coverage check; it is just a
+    cheaper way to obtain the graph that the check then runs on.
+    """
+    graph = ox.load_graphml(cache)
+    before = graph.number_of_nodes()
+    graph, unreachable = repair_station_coverage(
+        ox, graph, batch, buffer_m, index, report)
+    if unreachable:
+        # The marker still says "current", and about its PARTS that is true,
+        # so it is left alone. This error is what stops the run.
+        report.error(
+            "walkgraph", "batch_repair_unreachable",
+            f"batch {index:02d}: a station's repair buffer could not be "
+            "fetched. Re-run `make walkgraph`.",
+        )
+        return graph
+    if graph.number_of_nodes() != before:
+        # Write the repair back, so the next run does not pay for it again,
+        # and refresh the marker's node and edge counts so the file on disk
+        # and the file describing it stay the same file. The part counts are
+        # carried over: a repair says nothing about the original download.
+        requested, fetched = stored_part_counts(index)
+        ox.save_graphml(graph, cache)
+        write_marker(index, batch, buffer_m, graph,
+                     parts_requested=requested, parts_fetched=fetched)
+        report.count("walkgraph", "repaired_caches_rewritten")
+        log.info("batch %02d: repaired cache written back", index)
+    return graph
+
+
+def nx_compose(a, b):
+    """networkx.compose, imported where it is used rather than at module load.
+
+    build() imports networkx lazily so that `--help` and the unit tests do not
+    pay for the geospatial stack; this keeps that true for the helpers too.
+    """
+    import networkx as nx
+    return nx.compose(a, b)
 
 
 def build(
@@ -323,6 +501,9 @@ def build(
             # One-time migration: stamp a cache we have independently checked
             # instead of paying to download it again.
             g = ox.load_graphml(cache)
+            # Adopting is the one place that stamps a cache nobody checked, so
+            # it is the last place that should skip the coverage check.
+            g, _ = repair_station_coverage(ox, g, batch, buffer_m, i, report)
             # An adopted cache was not fetched by this run, so its part count
             # is unknown. Claiming 1 of 1 would be a lie; claiming completeness
             # is the whole point of adopting, so it is recorded as self-
@@ -336,7 +517,8 @@ def build(
 
         if cache.exists() and not stale and current:
             log.info("batch %02d: cached", i)
-            graphs.append(ox.load_graphml(cache))
+            graphs.append(
+                load_cached_batch(ox, cache, i, batch, buffer_m, report))
             continue
 
         if cache.exists() and not stale and not current:
@@ -367,6 +549,13 @@ def build(
         log.info("batch %02d: %d nodes, %d edges from %d of %d part(s)",
                  i, g.number_of_nodes(), g.number_of_edges(), len(subs), len(parts))
 
+        # Check the batch against the only thing it is for, and repair what it
+        # missed. See refetch_for_station for why a polygon can come back with
+        # a lobe silently absent.
+        g, repair_unreachable = repair_station_coverage(
+            ox, g, batch, buffer_m, i, report)
+        unreachable_parts += repair_unreachable
+
         if unreachable_parts:
             # Do NOT stamp this cache. The graphml is still written so the
             # next run has something to start from, but without a current
@@ -377,9 +566,9 @@ def build(
             report.error(
                 "walkgraph",
                 "batch_incomplete_not_cached",
-                f"batch {i:02d}: {unreachable_parts} of {len(parts)} polygon "
-                "part(s) could not be fetched; the batch is NOT marked current "
-                "and will be re-downloaded. Re-run `make walkgraph`.",
+                f"batch {i:02d}: {unreachable_parts} polygon(s) could not be "
+                "fetched; the batch is NOT marked current and will be "
+                "re-downloaded. Re-run `make walkgraph`.",
             )
             graphs.append(g)
             continue
