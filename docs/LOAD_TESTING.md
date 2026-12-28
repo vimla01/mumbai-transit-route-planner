@@ -73,6 +73,40 @@ cores.** At the knee k6 was using about 2.2 of them. Every number below is
 therefore a *lower bound* on what the engine would do with a generator on a
 separate machine.
 
+**And the caveat has teeth.** Re-running the 2,000 req/s point four times on
+the same binary and feed, on a day when an editor and a browser were also
+using the box, gave 698, 966, 389 and 1,656 dropped iterations and a station
+p95 ranging from 124 ms to 349 ms — a 4× spread with nothing changed. Load
+average during the runs was 13.8 on 12 cores. The table below was taken on a
+quiet machine; near the knee, where the queue is the thing being measured,
+these numbers are **not reproducible on a desktop doing anything else**, and
+a difference of less than about 2× between two sweeps says nothing. The
+low-rate rows (200 req/s), where the server is nowhere near saturated, are
+the stable ones and the honest service-time figures.
+
+### Did the bigger walk graph cost anything?
+
+The coverage repair (`docs/DATA_SOURCES.md` §12) grew the walking network
+from 71,199 to 71,855 nodes, so the question is whether door-to-door got
+slower. At 200 req/s, where the measurement is stable — three runs agreed
+within 2% — against the committed post-optimisation row:
+
+| 200 req/s | before | after the repair |
+|---|---|---|
+| station p95 | 2.2 ms | 2.56 ms |
+| door-to-door p95 | 16.7 ms | 20.3 ms |
+
+Door-to-door is 21% slower, which looks like the answer until you look at the
+control. **A station query never touches the walk graph** — it is stop id to
+stop id, pure RAPTOR — and it moved 16%, almost the same proportion. A cause
+that only affects the walking network cannot move the query that does not use
+it, so the common factor is the machine, not the graph.
+
+That is as far as this box can take the question. Separating a 1% graph
+growth from ambient noise needs a quiet machine, and the right instrument is
+`make bench`, which measures in-process and showed A* settling 5,668 nodes
+against 4,768 on a *different* random pair sample — not a comparison either.
+
 Constant-rate runs, 20–30s each. These are the **baseline**, before the
 heuristic change described further down; the after figures are in
 [What it bought](#what-it-bought).
@@ -125,8 +159,11 @@ when demand exceeded supply the pool simply allocated, which is what it is
 designed to do.
 
 **Door-to-door costs roughly 10× a station query**, which matches the ratio
-Phase 6 measured in process. Two A* searches over a 61,729-node walk graph
-dominate; RAPTOR itself is the cheap part.
+Phase 6 measured in process. Several A* searches over the walking network
+dominate; RAPTOR itself is the cheap part. (The graph was 61,729 nodes when
+these runs were made and is 71,855 today, after Metro and the coverage repair
+in `docs/DATA_SOURCES.md` §12. The figures below are left at the size they
+were actually measured on rather than restated at a size nobody measured.)
 
 ### Where the ceiling comes from
 
