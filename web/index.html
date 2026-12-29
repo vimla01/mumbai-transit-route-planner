@@ -2,9 +2,33 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover lets the app paint under a notch; the CSS then uses
+         env(safe-area-inset-*) so nothing lands beneath one. -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <title>Lokal — Mumbai transit</title>
-    <meta name="description" content="Plan a journey on Mumbai's suburban rail network." />
+    <meta
+      name="description"
+      content="Plan a journey across Mumbai's suburban rail and Metro network."
+    />
+
+    <link rel="manifest" href="/manifest.webmanifest" />
+
+    <!-- Two theme colours so the browser chrome follows the app's own dark
+         mode rather than staying light behind a dark UI. -->
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
+
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" />
+    <link rel="icon" href="/icon-192.png" sizes="192x192" />
+    <!-- iOS ignores the manifest's icons and reads this one. -->
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="Lokal" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   </head>
   <body>
     <div id="root"></div>

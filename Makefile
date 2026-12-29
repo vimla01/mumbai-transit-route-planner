@@ -142,6 +142,11 @@ metro-report: ## Match Mumbai Metro stations to OSM and print what needs review
 suggest-aliases: ## Build, printing alias candidates for any unmatched station
 	$(PYTHON) -m pipeline.build_gtfs --suggest-aliases
 
+.PHONY: web-icons
+web-icons: venv ## Regenerate the PWA icons into web/public/ (needs Pillow)
+	$(VPY) -m pip install --quiet Pillow
+	$(VPY) web/tools/make_icons.py
+
 .PHONY: test
 test: test-pipeline test-router test-web ## Run every test suite
 
@@ -154,7 +159,7 @@ test-router: ## Run the Go engine tests, including the correctness oracle
 	cd $(ROUTER) && $(GO) test ./... -count=1
 
 .PHONY: test-web
-test-web: ## Run the frontend unit tests (formatting and line colours)
+test-web: ## Run the frontend unit tests (formatting, colours, API client, service worker)
 	cd web && npm install --no-audit --no-fund && npm test
 
 .PHONY: test-strict

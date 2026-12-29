@@ -5,6 +5,7 @@ import { MapView, type PickTarget } from "./components/MapView";
 import { SearchPanel, type EndpointValue } from "./components/SearchPanel";
 import { JourneyList } from "./components/JourneyList";
 import { stopLabel } from "./lib/format";
+import { isOnline, registerServiceWorker, watchConnectivity } from "./lib/pwa";
 
 export default function App() {
   const [stops, setStops] = useState<Stop[]>([]);
@@ -26,9 +27,19 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const [online, setOnline] = useState(isOnline);
+  const [applyUpdate, setApplyUpdate] = useState<(() => void) | null>(null);
+
   // One in-flight search at a time: a slow earlier request must not overwrite
   // the results of a later one.
   const inFlight = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    // setState with a function argument would CALL it, so the updater has to
+    // return the callback rather than be it.
+    registerServiceWorker((apply) => setApplyUpdate(() => apply));
+    return watchConnectivity(setOnline);
+  }, []);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -142,6 +153,23 @@ export default function App() {
             onSwap={swap}
             onSubmit={search}
           />
+        )}
+
+        {!online && (
+          <p className="hint offline">
+            You are offline. Stations and the map are from the last time this
+            was open; planning a journey needs the engine, because a saved
+            answer would be about a time that has passed.
+          </p>
+        )}
+
+        {applyUpdate && (
+          <p className="hint update">
+            A new version is ready.{" "}
+            <button type="button" className="linklike" onClick={applyUpdate}>
+              Reload to update
+            </button>
+          </p>
         )}
 
         {picking && (
