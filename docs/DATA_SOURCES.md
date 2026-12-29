@@ -1129,3 +1129,179 @@ better than the file on disk — but writing it back under a marker that still
 says "current" caches a hole, which is §11 again with a nicer cause. It took
 a test with a *mixed* outcome to pin down; a test where everything fails and
 a test where everything succeeds both pass either way.
+
+## 13. Phase 9 — BEST buses: investigation report
+
+The brief listed city buses as a stretch goal. Metro turned out to be sitting
+inside `mumbaidb.zip` already (§10), so the first question was whether buses
+were too.
+
+**They are. They are also not routable.** This section is the evidence, and
+`make bus-report` reproduces every number in it.
+
+### 13.1 The archive has a second, undocumented format
+
+`mumbaidb.zip` carries two unrelated layouts. Suburban rail is
+`local/<LINE>/` — an `index` plus one binary file per station. Buses are
+`bus/<OPERATOR>/`, three flat files:
+
+```
+bus/BEST/EN_b1   176 KB   routes:  "1(Up),0,0,1,2,2,3,..."   indices into b2
+bus/BEST/EN_b2    94 KB   stops:   "MAHIM CHURCH/ BUS STATION:MAHIM (W)"
+bus/BEST/EN_b3   6.6 MB   times:   [binary index][JSON blobs]
+```
+
+All three are stored as the **bitwise complement** of UTF-8 — every byte is
+`255 - b`. `EN_b3`'s index is plain big-endian and is *not* complemented; only
+the blobs it points at are. That is obfuscation, not encryption, and the
+decoder is `pipeline/busdb.py`.
+
+Six Mumbai-region operators are present (the archive also ships Kolhapur,
+Pune and an empty Delhi tree):
+
+| operator | stops | route numbers | directions | trips |
+|---|---|---|---|---|
+| BEST | 2,705 | 621 | 1,063 | 80,666 |
+| TMT | 605 | 97 | 190 | 6,612 |
+| NMMT | 1,216 | 137 | 250 | 3,183 |
+| VVMT | 380 | 31 | 61 | 2,015 |
+| KDMT | 482 | 70 | 116 | 1,670 |
+| MBMT | 370 | 22 | 42 | 1,465 |
+| **total** | **5,758** | **978** | **1,722** | **95,611** |
+
+### 13.2 Why it cannot be routed: one time per trip
+
+A decoded `EN_b3` blob looks like this, in full:
+
+```json
+{"time_text": "12:00 AM MAHIM CHURCH/ BUS STATION:MAHIM (W) - COLABA DEPOT:ELECTRIC HOUSE:COLABA\n
+               01:05 AM MAHIM CHURCH/ BUS STATION:MAHIM (W) - COLABA DEPOT:ELECTRIC HOUSE:COLABA\n
+               02:00 AM MAHIM CHURCH/ BUS STATION:MAHIM (W) - COLABA DEPOT:ELECTRIC HOUSE:COLABA"}
+```
+
+One line per trip, and each line states **when the bus leaves its first stop**
+and nothing else. There is no arrival at the terminus, so there is not even a
+total running time to spread across the route.
+
+Route 1(Up) has 43 stops. The source states **1 of its 43 times.**
+
+This was checked exhaustively rather than sampled — every blob of every
+operator, 95,611 trip lines in all:
+
+```
+trip_lines_with_more_than_one_time                  0
+```
+
+GTFS `stop_times` needs an arrival and a departure at every stop of every
+trip. Building that here means inventing 42 times out of 43, and the project's
+rule is that missing data fails loudly and is never filled in. **So buses stay
+out of the feed.**
+
+`make bus-report` **exits non-zero** if that ever stops being true. If a
+future archive ships running times, the report raises `timetable_shape_changed`
+rather than quietly continuing to agree with this section.
+
+### 13.3 The second blocker: no coordinates
+
+Bus stops carry a name and an area — `SHITALADEVI MANDIR:MAHIM (W)` — and no
+latitude or longitude. Suburban matching has a safety net in
+`all_stations_lat_lon.csv` (§10.5); it covers none of the 5,758 bus stops.
+
+Resolving them would mean fuzzy-matching 5,758 names against OSM with nothing
+to check the result against. Metro needed careful work for 68 stations with
+two structural checks available. This is 85× the names with neither check.
+
+### 13.4 There is a usable feed elsewhere — and it has a different problem
+
+Since the archive cannot supply times, the obvious next question is whether
+anyone else publishes them. BEST has no official GTFS download. Two community
+feeds exist:
+
+| source | licence | verdict |
+|---|---|---|
+| [croyla/mumbai-gtfs](https://github.com/croyla/mumbai-gtfs) | **MIT-0** | usable |
+| [reclaimchennai/India_GTFS](https://github.com/reclaimchennai/India_GTFS) | **none** | unusable — no licence means all rights reserved |
+
+The MIT-0 feed is real and current (`feed_start_date` 2026-12-20, end
+2027-06-18, published by BLRTransit):
+
+| | this feed | Lokal today |
+|---|---|---|
+| agencies | 5 (BEST, TMT, NMMT, KDMT, VVMT) | 2 |
+| routes | 1,402 | 12 |
+| trips | 93,072 | 3,954 |
+| stops | 9,482, **all with coordinates** | 191 |
+| stop_times | **2,683,250** | 71,110 |
+
+So the data exists. The problem is what it does to the architecture.
+
+### 13.5 The wall: transitive closure does not survive 9,482 stops
+
+RAPTOR requires a **transitively closed** footpath set. That requirement is
+load-bearing, not decorative — §8.3 records what happened when it was
+bounded — and closure turns every connected component into a clique, costing
+`n(n-1)` entries for a component of size `n`.
+
+Today that is affordable: 23 components, the largest 10 stations, 362
+footpaths total. Adding the bus feed at the current 1,300 m cap:
+
+| | stops | components | largest | **closure** |
+|---|---|---|---|---|
+| today | 191 | 23 | 10 | **362** |
+| + buses | 9,673 | 41 | **8,834** | **78,499,808** |
+
+Nine out of ten stops collapse into a single component, and the footpath table
+goes from 362 entries to **78.5 million** — around 217,000×. RAPTOR relaxes
+footpaths from every marked stop on every round, so this is not a storage
+problem that a bigger machine fixes; it is the inner loop.
+
+Lowering the cap does not rescue it gently. Sweeping it shows a **percolation
+threshold between 300 m and 400 m**:
+
+| cap | direct pairs | components | largest | closure |
+|---|---|---|---|---|
+| 150 m | 14,796 | 3,416 | 68 | 52,428 |
+| 200 m | 20,812 | 2,431 | 153 | 137,722 |
+| 300 m | 36,681 | 1,017 | 482 | 1,287,626 |
+| 400 m | 57,523 | 487 | **4,336** | 22,333,840 |
+| 600 m | 112,395 | 209 | 7,470 | 56,103,520 |
+| 1,300 m | 412,043 | 41 | 8,834 | 78,499,808 |
+
+Between 300 m and 400 m a giant component forms and the closure explodes by
+17×. Below the threshold the network is a mist of small components; above it,
+one blob. There is no comfortable middle.
+
+And the threshold is in the wrong place. Staying under it means a cap around
+200 m — but the interchanges Lokal depends on are all longer than that:
+
+| interchange | walk |
+|---|---|
+| Ghatkopar ↔ Metro Ghatkopar | 134 m |
+| Andheri ↔ Metro Andheri | 410 m |
+| CSMT ↔ Metro CSMT | 516 m |
+| Churchgate ↔ Metro Churchgate | 559 m |
+| Dadar ↔ Metro Dadar | 781 m |
+
+A single global cap cannot serve both. At 200 m the metro stops connecting to
+the suburban network at all, which is most of what Phase 8 was for.
+
+### 13.6 Conclusion
+
+Buses are **not** a data-sourcing problem, which is what the stretch goal
+assumed. They are an architecture problem:
+
+1. The archive we already have cannot supply stop times, and never could.
+2. A properly licensed feed that *can* exists and is current.
+3. Adding it breaks the footpath design — not at the margin, but by two
+   orders of magnitude, and lowering the cap to compensate breaks Metro.
+
+Doing this properly means replacing the global transitive closure with
+something that does not form cliques — per-mode caps, a stop-clustering step
+that collapses a bus shelter pair into one node before closure, or dropping
+the closure requirement and using a RAPTOR variant that relaxes footpaths
+differently. Each of those is a redesign of the part of the engine the oracle
+currently proves correct, so none of them is a small change.
+
+**Buses are therefore out of scope until that redesign is chosen.** The
+decoder, the report and this measurement stay in the repo so the decision can
+be revisited with evidence instead of guesses.
