@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Stop } from "../lib/api";
+import { CLOSED, onKey, optionId, reconcile } from "../lib/combobox";
+import type { ComboboxState } from "../lib/combobox";
 import { stopLabel } from "../lib/format";
 import type { PickTarget } from "./MapView";
 
@@ -161,7 +163,8 @@ interface FieldProps {
  */
 function StationField({ id, label, stops, value, picking, onChange, onPickOnMap }: FieldProps) {
   const [text, setText] = useState("");
-  const [open, setOpen] = useState(false);
+  const [combo, setCombo] = useState<ComboboxState>(CLOSED);
+  const listId = `${id}-listbox`;
 
   const matches = useMemo(() => {
     const q = text.trim().toLowerCase();
@@ -177,7 +180,17 @@ function StationField({ id, label, stops, value, picking, onChange, onPickOnMap 
     return [...starts, ...contains].slice(0, 8);
   }, [text, stops]);
 
-  const shown = value && !open ? value.label : text;
+  // The highlight is re-pointed whenever the list changes under it, so a
+  // narrowing search can never leave Enter aimed at a station scrolled away.
+  const state = reconcile(combo, matches.length);
+  const showList = state.open && matches.length > 0;
+  const shown = value && !state.open ? value.label : text;
+
+  function commit(s: Stop) {
+    onChange({ value: s.id, label: stopLabel(s.id) });
+    setText("");
+    setCombo(CLOSED);
+  }
 
   return (
     <div className="field station">
@@ -188,44 +201,77 @@ function StationField({ id, label, stops, value, picking, onChange, onPickOnMap 
           autoComplete="off"
           placeholder="Station name, or click the map"
           value={shown}
+          // The combobox contract, as the ARIA pattern specifies it. Without
+          // these a screen reader announces a plain text box and never says
+          // that a list appeared, how many options it holds, or which one the
+          // arrow keys are currently on.
+          role="combobox"
+          aria-expanded={showList}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            showList && state.active >= 0 ? optionId(id, state.active) : undefined
+          }
           onChange={(e) => {
             setText(e.target.value);
-            setOpen(true);
+            // Typing reopens the list but highlights nothing: the first
+            // ArrowDown should land on the best match, not the second.
+            setCombo({ open: true, active: -1 });
             if (value) onChange(null);
           }}
-          onFocus={() => setOpen(true)}
-          onBlur={() => window.setTimeout(() => setOpen(false), 120)}
+          onKeyDown={(e) => {
+            const r = onKey(e.key, state, matches.length);
+            if (r.preventDefault) e.preventDefault();
+            setCombo(r.state);
+            if (r.select && matches[state.active]) commit(matches[state.active]);
+          }}
+          onFocus={() => setCombo((c) => ({ open: true, active: c.active }))}
+          // The delay lets a click on an option land before the list is torn
+          // down. Keyboard users never reach this: Tab and Escape close it
+          // through onKey, which is immediate.
+          onBlur={() => window.setTimeout(() => setCombo(CLOSED), 120)}
         />
         <button
           type="button"
           className={picking ? "pick active" : "pick"}
           onClick={onPickOnMap}
           title="Pick on the map"
+          aria-label={`Pick ${label.toLowerCase()} on the map`}
           aria-pressed={picking}
         >
           ⌖
         </button>
       </div>
-      {value && !open && <span className="chip">{value.value}</span>}
-      {open && matches.length > 0 && (
-        <ul className="suggestions">
-          {matches.map((s) => (
-            <li key={s.id}>
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  onChange({ value: s.id, label: stopLabel(s.id) });
-                  setText("");
-                  setOpen(false);
-                }}
-              >
-                {stopLabel(s.id)}
-              </button>
+      {value && !state.open && <span className="chip">{value.value}</span>}
+      <ul
+        className="suggestions"
+        id={listId}
+        role="listbox"
+        aria-label={`${label} station suggestions`}
+        hidden={!showList}
+      >
+        {showList &&
+          matches.map((s, i) => (
+            <li
+              key={s.id}
+              id={optionId(id, i)}
+              role="option"
+              aria-selected={i === state.active}
+              className={i === state.active ? "active" : undefined}
+              // Focus stays in the input -- that is what aria-activedescendant
+              // is for -- so the option must not steal it on mousedown.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => commit(s)}
+            >
+              {stopLabel(s.id)}
             </li>
           ))}
-        </ul>
-      )}
+      </ul>
+      {/* Announced, not shown: a sighted user can see the list appear and how
+          long it is, and a screen reader user cannot. */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {showList ? `${matches.length} station${matches.length === 1 ? "" : "s"}` : ""}
+      </span>
     </div>
   );
 }

@@ -177,10 +177,29 @@ export default function App() {
             Click the map or a station to set <strong>{picking}</strong>.
           </p>
         )}
-        {error && <div className="error">{error}</div>}
+        {/* role="alert" because a search failure is the one message that must
+            interrupt. Without it the button says "Find journeys" again and
+            nothing else happens, which a screen reader user cannot tell apart
+            from the search having worked. */}
+        {error && (
+          <div className="error" role="alert">
+            {error}
+          </div>
+        )}
         {/* Shown whether or not there are journeys: the walking-budget note
             arrives WITH results, explaining why they break the budget. */}
         {note && <p className="hint">{note}</p>}
+
+        {/* The result count, announced politely. Journeys appearing in the
+            sidebar is a visual event; this is the only thing that makes it an
+            audible one. Kept out of the alert above so it never interrupts. */}
+        <span className="sr-only" role="status" aria-live="polite">
+          {busy
+            ? "Searching"
+            : journeys.length > 0
+              ? `${journeys.length} journey${journeys.length === 1 ? "" : "s"} found`
+              : ""}
+        </span>
 
         {journeys.length > 0 && (
           <JourneyList journeys={journeys} selected={selected} onSelect={setSelected} />
