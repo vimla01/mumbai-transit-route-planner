@@ -143,7 +143,7 @@ suggest-aliases: ## Build, printing alias candidates for any unmatched station
 	$(PYTHON) -m pipeline.build_gtfs --suggest-aliases
 
 .PHONY: test
-test: test-pipeline test-router ## Run every test suite
+test: test-pipeline test-router test-web ## Run every test suite
 
 .PHONY: test-pipeline
 test-pipeline: ## Run the pipeline test suite (offline)
@@ -152,6 +152,10 @@ test-pipeline: ## Run the pipeline test suite (offline)
 .PHONY: test-router
 test-router: ## Run the Go engine tests, including the correctness oracle
 	cd $(ROUTER) && $(GO) test ./... -count=1
+
+.PHONY: test-web
+test-web: ## Run the frontend unit tests (formatting and line colours)
+	cd web && npm install --no-audit --no-fund && npm test
 
 .PHONY: test-strict
 test-strict: ## Like `test`, but a missing feed FAILS instead of skipping
@@ -167,6 +171,7 @@ ci: ## Run locally what .github/workflows/ci.yml runs (no data needed)
 	  ./internal/api/ ./internal/plan/ ./internal/walk/ ./internal/spatial/
 	$(PYTHON) -m unittest discover -s pipeline/tests -t .
 	cd web && npm run build
+	cd web && npm test
 
 .PHONY: skips
 skips: ## List the tests that skip when the feed has not been built

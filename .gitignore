@@ -32,6 +32,11 @@ htmlcov/
 node_modules/
 web/dist/
 web/.vite/
+# TypeScript's incremental build cache. Rewritten by every `tsc -b`, so
+# tracking it makes the tree look dirty after any build. Two were committed
+# before this rule existed; `git rm --cached` takes them out of the index
+# without deleting them from disk.
+*.tsbuildinfo
 
 # ---------- editors / OS ----------
 .DS_Store

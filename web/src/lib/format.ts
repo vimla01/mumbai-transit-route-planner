@@ -8,7 +8,10 @@
 export function clock(gtfsTime: string): string {
   const [h, m] = gtfsTime.split(":");
   const hours = Number(h);
-  if (Number.isNaN(hours)) return gtfsTime;
+  // The minute part is checked as well as the hour because Number("") is 0,
+  // not NaN -- so an empty string sails past a NaN guard and renders as
+  // "00:undefined". Anything this cannot read is returned untouched.
+  if (m === undefined || Number.isNaN(hours)) return gtfsTime;
   if (hours >= 24) return `${String(hours - 24).padStart(2, "0")}:${m}⁺`;
   return `${String(hours).padStart(2, "0")}:${m}`;
 }

@@ -189,6 +189,16 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
+`make test-web` runs 39 unit tests over the frontend's pure logic — GTFS clock
+formatting, and the WCAG rule that picks badge text colour. No DOM, no browser,
+no component rendering: these cover the parts where being wrong is silent. The
+contrast tests reimplement the WCAG formula rather than importing the one under
+test, for the same reason the engine checks RAPTOR against TD-Dijkstra — a test
+that calls the same function agrees with a wrong implementation. All 17
+mutations tried against them were caught, and writing them turned up a real
+bug: `Number("")` is `0` rather than `NaN`, so an empty time string slipped
+past the guard in `clock()` and rendered as `00:undefined`.
+
 ## What the load test produces
 
 `make load` builds the engine, starts it, drives it with
@@ -375,8 +385,8 @@ routes scanned.
 ## Continuous integration
 
 Four jobs on every push: the Go engine (gofmt, vet, `go mod tidy -diff`,
-tests, race detector), the Python pipeline, the frontend type-check and
-build, and the Docker image.
+tests, race detector), the Python pipeline, the frontend (type-check, build
+and unit tests), and the Docker image.
 
 The interesting part is what CI *cannot* do. `data/` is gitignored for
 licensing reasons, so a runner starts with no feed — and **sixteen tests skip,

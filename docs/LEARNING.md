@@ -2573,3 +2573,86 @@ silently applied the default. And the ribbon tooltip read `leg.metres`, which
 footpath legs don't carry, so the longest walk in the journey had an empty
 tooltip. I used the duration instead rather than multiplying seconds by the
 walking speed, because that would be presenting arithmetic as a measurement.
+
+---
+
+# Testing the frontend's pure logic
+
+## Concepts
+
+### `Number("")` is 0, not NaN
+
+`clock()` turns a GTFS time into something displayable, and guarded its input
+like this:
+
+```ts
+const [h, m] = gtfsTime.split(":");
+const hours = Number(h);
+if (Number.isNaN(hours)) return gtfsTime;   // looks defensive
+```
+
+It is not defensive. `"".split(":")` is `[""]`, so `m` is `undefined` and `h`
+is `""` — and `Number("")` is **0**, which is not NaN. The guard never fires
+and the function renders `"00:" + undefined`, i.e. `00:undefined`, straight
+into the journey list.
+
+The empty string is the odd one out in JavaScript's numeric coercion:
+`Number("abc")` is NaN and gets caught, `Number(" ")` is 0, `Number([])` is 0.
+Guarding the *hour* was the obvious thing; the bug was in the minute. The fix
+checks `m === undefined` as well, and the first test I wrote for the function
+found it.
+
+### Test the formula against the formula, not against itself
+
+`textOn()` picks black or white for a line badge by computing WCAG contrast.
+The tempting test is to import its `contrast()` helper and check the answer
+agrees — which proves nothing, because a wrong `contrast()` would make the
+test agree with the wrong answer.
+
+So the test **reimplements** relative luminance from the W3C definition and
+asserts `textOn` picks whichever colour that independent calculation says is
+better, for every line in the palette. It is the same tactic as checking
+RAPTOR against time-dependent Dijkstra: a second implementation that can
+disagree is worth more than a hundred assertions sharing one.
+
+The mutation run bears this out — swapping the red and green luminance
+coefficients, and dropping the sRGB gamma ramp entirely, were both caught.
+Neither would have been by a test that called the same helper.
+
+### Tests as a guard on a comment
+
+`textOn`'s docstring claims Western (4.36) and Harbour (4.34) fall just short
+of WCAG AA, and that this is a property of those two colours rather than of
+the rule. That is a precise, checkable claim sitting in a comment where it
+will quietly rot.
+
+One test pins the two numbers; another asserts that **exactly** those two
+colours fall short. If a line is recoloured, or a new one added badly, the
+second test fails and names the comment that has become wrong. A comment that
+a test enforces is documentation; one that nothing enforces is folklore.
+
+## Likely interview questions
+
+**You had no frontend tests. What did you add, and why those?**
+39 tests over the two pure modules: GTFS clock formatting and the line-colour
+contrast rule. I deliberately did not add component or DOM tests — the React
+in this app is thin, and the places where being wrong is *silent* are the
+formatters. A time past midnight rendering as 25:40, or a badge at contrast
+2.2, both look fine in a screenshot.
+
+**Did they find anything?**
+Yes, immediately: `clock("")` returned `00:undefined`, because the NaN guard
+was on the hour and `Number("")` is 0, not NaN.
+
+**How do you test a contrast function without re-stating its own answer?**
+Reimplement the WCAG formula in the test from the published definition and
+check the function agrees. Same idea as the RAPTOR/TD-Dijkstra oracle. The
+mutation run proved the point: swapping the red and green coefficients and
+removing the gamma ramp were both caught, and a test sharing the helper would
+have missed both.
+
+**Why vitest 2 rather than the current one?**
+vitest 5 needs vite ≥ 6 and this project pins vite 5.4.11. Upgrading the build
+toolchain to add tests is the tail wagging the dog, so I pinned vitest 2.1.9,
+which lists vite ^5.0.0 as its peer. It is a dev dependency, shares the vite
+config, and adds nothing to the bundle — still 40 modules.

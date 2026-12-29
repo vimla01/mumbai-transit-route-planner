@@ -144,6 +144,12 @@ jobs:
       - name: Type-check and build
         run: npm run build
 
+      # The frontend's pure logic: GTFS clock formatting (times past 24:00:00)
+      # and the WCAG contrast rule that picks badge text colour. No DOM and no
+      # browser, so this needs nothing the build step did not already install.
+      - name: Tests
+        run: npm test
+
   image:
     name: Docker image
     runs-on: ubuntu-latest
