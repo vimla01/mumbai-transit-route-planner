@@ -108,6 +108,11 @@ type healthResponse struct {
 	// When it is below Stops, door-to-door routing near the rest will find no
 	// way in or out, and saying so here is better than a confusing empty result.
 	StopsWithWalkAccess int `json:"stops_with_walk_access"`
+	// Footpaths names the walking strategy this process is routing with.
+	// Both return identical journeys, so this does not describe the answers;
+	// it is here so a benchmark or a bug report records which one produced
+	// the timings, rather than someone having to infer it from the flags.
+	Footpaths string `json:"footpath_strategy"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +132,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		WalkEdges:   graph.NumEdges(),
 
 		StopsWithWalkAccess: s.planner.Coverage().Covered,
+		Footpaths:           s.planner.FootpathStrategy().String(),
 	})
 }
 

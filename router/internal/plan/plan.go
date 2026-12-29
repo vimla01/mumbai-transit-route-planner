@@ -186,6 +186,11 @@ type Planner struct {
 	walkPool   sync.Pool
 	raptorPool sync.Pool
 
+	// footpaths is the walking strategy every borrowed Searcher is set to.
+	// It is fixed for the Planner's lifetime, so a pooled Searcher can never
+	// come back configured for a different one.
+	footpaths raptor.FootpathStrategy
+
 	coverage Coverage
 }
 
@@ -194,6 +199,9 @@ func (p *Planner) Feed() *gtfs.Feed { return p.feed }
 
 // Graph exposes the loaded walking network, which is read-only.
 func (p *Planner) Graph() *walk.Graph { return p.graph }
+
+// FootpathStrategy reports which walking strategy this planner searches with.
+func (p *Planner) FootpathStrategy() raptor.FootpathStrategy { return p.footpaths }
 
 func (p *Planner) borrowWalk() *walk.Searcher {
 	if s, ok := p.walkPool.Get().(*walk.Searcher); ok && s != nil {
@@ -205,10 +213,15 @@ func (p *Planner) borrowWalk() *walk.Searcher {
 func (p *Planner) returnWalk(s *walk.Searcher) { p.walkPool.Put(s) }
 
 func (p *Planner) borrowRaptor() *raptor.Searcher {
-	if s, ok := p.raptorPool.Get().(*raptor.Searcher); ok && s != nil {
-		return s
+	s, ok := p.raptorPool.Get().(*raptor.Searcher)
+	if !ok || s == nil {
+		s = raptor.NewSearcher(p.feed)
 	}
-	return raptor.NewSearcher(p.feed)
+	// Set on every borrow rather than only at construction. A Searcher from
+	// the pool was configured by whoever last used it, and this is one field
+	// write against a search that costs microseconds.
+	s.SetFootpathStrategy(p.footpaths)
+	return s
 }
 
 func (p *Planner) returnRaptor(s *raptor.Searcher) { p.raptorPool.Put(s) }
@@ -226,6 +239,13 @@ type PlannerOptions struct {
 	// incomplete is worse than one that serves what it can and says what it
 	// cannot.
 	AllowPartialCoverage bool
+
+	// Footpaths selects how RAPTOR relaxes a round's walking phase. The zero
+	// value is raptor.ClosureFootpaths, which is what the engine has always
+	// done. See docs/ARCHITECTURE.md, "Two footpath strategies, one answer":
+	// the two are proven to return identical journeys, so this is a
+	// performance and feed-size choice, not a routing one.
+	Footpaths raptor.FootpathStrategy
 }
 
 // Coverage reports how much of the network the walking graph reaches.
@@ -256,6 +276,7 @@ func NewPlannerWithOptions(feed *gtfs.Feed, graph *walk.Graph, opt PlannerOption
 		stopIndex: spatial.New(feed.StopLat, feed.StopLon, 1000),
 		stopNode:  make([]int32, feed.NumStops()),
 		stopSnapM: make([]float64, feed.NumStops()),
+		footpaths: opt.Footpaths,
 	}
 	for i := 0; i < feed.NumStops(); i++ {
 		node, dist, ok := graph.Nearest(feed.StopLat[i], feed.StopLon[i], snapMaxMetres)

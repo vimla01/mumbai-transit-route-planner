@@ -13,6 +13,7 @@ import (
 	"lokal/internal/api"
 	"lokal/internal/feedtest"
 	"lokal/internal/plan"
+	"lokal/internal/raptor"
 )
 
 // testServer builds a two-station network with a street lattice and serves it.
@@ -30,6 +31,22 @@ func testServer(t *testing.T, opt api.Options) http.Handler {
 		t.Fatalf("NewPlanner: %v", err)
 	}
 	return api.NewServer(p, slog.New(slog.DiscardHandler), opt).Handler()
+}
+
+// testServerWith is testServer with the footpath strategy chosen.
+func testServerWith(t *testing.T, mode raptor.FootpathStrategy) http.Handler {
+	t.Helper()
+	b := feedtest.New()
+	b.Stop("SOUTH", 19.000, 72.800)
+	b.Stop("NORTH", 19.036, 72.800)
+	b.Trip("R1", "WD", "T1", feedtest.At("SOUTH", "09:00"), feedtest.At("NORTH", "09:20"))
+	b.WalkLattice(19.000, 72.800, 19.036, 72.818, 5, 3)
+	f, g := b.LoadWithWalk(t)
+	p, err := plan.NewPlannerWithOptions(f, g, plan.PlannerOptions{Footpaths: mode})
+	if err != nil {
+		t.Fatalf("NewPlannerWithOptions: %v", err)
+	}
+	return api.NewServer(p, slog.New(slog.DiscardHandler), api.Options{}).Handler()
 }
 
 func get(t *testing.T, h http.Handler, target string) *httptest.ResponseRecorder {
@@ -61,6 +78,31 @@ func TestHealth(t *testing.T) {
 	decode(t, rec, &body)
 	if body.Status != "ok" || body.Stops != 2 || body.Trips != 2 || body.WalkNodes == 0 {
 		t.Fatalf("unexpected health body: %+v", body)
+	}
+}
+
+// TestHealthReportsTheFootpathStrategy pins the one field nothing else can
+// check. Both strategies return identical journeys, so no route response and
+// no journey comparison can tell you which one a process is actually running.
+// /health is the only place that says, which makes a hardcoded answer there
+// worse than useless -- it would be a confident wrong label on a benchmark.
+func TestHealthReportsTheFootpathStrategy(t *testing.T) {
+	for _, tc := range []struct {
+		mode raptor.FootpathStrategy
+		want string
+	}{
+		{raptor.ClosureFootpaths, "closure"},
+		{raptor.DijkstraFootpaths, "dijkstra"},
+	} {
+		rec := get(t, testServerWith(t, tc.mode), "/health")
+		var body struct {
+			Footpaths string `json:"footpath_strategy"`
+		}
+		decode(t, rec, &body)
+		if body.Footpaths != tc.want {
+			t.Fatalf("planner running %s: /health says %q, want %q",
+				tc.mode, body.Footpaths, tc.want)
+		}
 	}
 }
 

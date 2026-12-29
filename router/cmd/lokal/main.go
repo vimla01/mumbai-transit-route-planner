@@ -49,11 +49,18 @@ func main() {
 		addr       = flag.String("addr", ":8080", "address to listen on with -serve")
 		cors       = flag.String("cors", "", "allow this browser origin (empty disables CORS)")
 		timeout    = flag.Duration("timeout", api.DefaultTimeout, "per-request timeout with -serve")
+		footpaths  = flag.String("footpaths", "closure", "footpath relaxation: closure or dijkstra")
 		verbose    = flag.Bool("v", false, "verbose logging")
 		pprofAddr  = flag.String("pprof", "", "serve pprof on this address, e.g. 127.0.0.1:6060 (empty disables it)")
 		pprofBlock = flag.Bool("pprof-contention", false, "also profile blocking and mutex contention (adds overhead; skews throughput)")
 	)
 	flag.Parse()
+
+	fpStrategy, err := parseFootpathStrategy(*footpaths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
 
 	level := slog.LevelWarn
 	if *verbose {
@@ -74,7 +81,7 @@ func main() {
 	}
 
 	if *serve {
-		runServer(feed, *feedDir, *addr, *cors, *timeout, log)
+		runServer(feed, *feedDir, *addr, *cors, *timeout, fpStrategy, log)
 		return
 	}
 
@@ -106,7 +113,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "error: -from-at and -to-at must be given together")
 			os.Exit(2)
 		}
-		runDoorToDoor(feed, *feedDir, *fromAt, *toAt, departAt, d, *kAccess, *maxWalk, *rounds)
+		runDoorToDoor(feed, *feedDir, *fromAt, *toAt, departAt, d, *kAccess, *maxWalk, *rounds, fpStrategy)
 		return
 	}
 
@@ -127,7 +134,9 @@ func main() {
 		os.Exit(2)
 	}
 	q := raptor.Query{Origin: origin, Destination: dest, Departure: departAt, Day: d, MaxRounds: *rounds}
-	res, err := raptor.NewSearcher(feed).Search(q)
+	rs := raptor.NewSearcher(feed)
+	rs.SetFootpathStrategy(fpStrategy)
+	res, err := rs.Search(q)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -252,6 +261,7 @@ func durStr(d gtfs.Seconds) string {
 func runDoorToDoor(
 	feed *gtfs.Feed, feedDir, fromAt, toAt string,
 	departAt gtfs.Seconds, day gtfs.Day, k int, maxWalkM float64, rounds int,
+	fpStrategy raptor.FootpathStrategy,
 ) {
 	graph, err := walk.Load(feedDir)
 	if err != nil {
@@ -263,7 +273,7 @@ func runDoorToDoor(
 	// which ones, so a thin patch of the walk graph is visible rather than
 	// silently producing "no journey found" near those stations.
 	planner, err := plan.NewPlannerWithOptions(feed, graph,
-		plan.PlannerOptions{AllowPartialCoverage: true})
+		plan.PlannerOptions{AllowPartialCoverage: true, Footpaths: fpStrategy})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -354,7 +364,7 @@ func parsePoint(s string) (plan.Point, error) {
 
 // runServer loads the walking network and serves the HTTP API until the
 // process is asked to stop.
-func runServer(feed *gtfs.Feed, feedDir, addr, cors string, timeout time.Duration, log *slog.Logger) {
+func runServer(feed *gtfs.Feed, feedDir, addr, cors string, timeout time.Duration, fpStrategy raptor.FootpathStrategy, log *slog.Logger) {
 	graph, err := walk.Load(feedDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -363,7 +373,7 @@ func runServer(feed *gtfs.Feed, feedDir, addr, cors string, timeout time.Duratio
 	// The server starts even when the walking network is incomplete, so
 	// station-to-station routing keeps working; /health reports the gap.
 	planner, err := plan.NewPlannerWithOptions(feed, graph,
-		plan.PlannerOptions{AllowPartialCoverage: true})
+		plan.PlannerOptions{AllowPartialCoverage: true, Footpaths: fpStrategy})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -406,5 +416,22 @@ func runServer(feed *gtfs.Feed, feedDir, addr, cors string, timeout time.Duratio
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+// parseFootpathStrategy turns the -footpaths flag into a strategy.
+//
+// An unknown value is an error rather than a silent fall back to the default.
+// Falling back would mean `-footpaths dijkstar` quietly benchmarked the
+// closure and reported it as the Dijkstra, which is exactly the kind of result
+// this project refuses to produce.
+func parseFootpathStrategy(name string) (raptor.FootpathStrategy, error) {
+	switch name {
+	case "closure":
+		return raptor.ClosureFootpaths, nil
+	case "dijkstra":
+		return raptor.DijkstraFootpaths, nil
+	default:
+		return 0, fmt.Errorf("unknown -footpaths %q: want closure or dijkstra", name)
 	}
 }

@@ -311,6 +311,18 @@ point:
 | footpath entries the feed must hold | 362 | 152 |
 | footpath edges relaxed per query | 255 | 150 |
 
+Either strategy can be selected at run time, so the comparison is something
+you can reproduce rather than take on trust:
+
+```bash
+lokal -footpaths dijkstra -from NERUL -to METRO_VIDHAN_BHAVAN -depart 04:13 -day saturday
+lokal -serve -footpaths dijkstra        # /health reports which one is live
+```
+
+An unknown value is an error, not a fall back to the default — otherwise
+`-footpaths dijkstar` would quietly benchmark the closure and report the number
+as the Dijkstra's.
+
 `make bench` emits this comparison; run it on an idle machine, as
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) requires.
 

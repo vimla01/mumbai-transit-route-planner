@@ -3115,6 +3115,22 @@ and what I measured rather than assumed. A flat scan beats a heap at 191
 stations. What changes is storage: 152 edges instead of 362, growing linearly
 with density instead of quadratically with component size.
 
+**How do you test that a configuration flag actually does something?**
+Not with the journeys, which is the trap here: the two strategies are *proven*
+to return identical ones, so no route response can reveal which is running. A
+flag that silently did nothing would leave every correctness test green. The
+only observable is work done, so the wiring tests assert on
+`raptor.Stats.FootpathsRelaxd`, and `/health` reports the live strategy
+because nothing else can. Both the "set it only at construction" and the
+"hardcode /health" mutants are caught by those.
+
+**Why set the strategy on every pool borrow rather than once?**
+Searchers are pooled across requests. Configuring one only when it is first
+constructed means a planner serves its early queries correctly and later ones
+with whatever the previous borrower left behind — intermittently, under
+concurrency, and invisibly, since both strategies give the same answers. One
+field write against a search costing microseconds is the right price.
+
 **A mutation survived. Doesn't that mean your tests are weak?**
 It depends which mutation. Three survived here and all three were performance
 changes that provably do not alter any answer — I measured each one's effect on

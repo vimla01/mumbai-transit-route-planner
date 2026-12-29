@@ -254,6 +254,14 @@ closure reports one, and the two strategies would differ in output shape
 without differing in any answer. Carrying the origin through keeps them
 byte-comparable, so any difference the oracle sees is a real one.
 
+**Selecting it.** `-footpaths closure|dijkstra` on the CLI and the server;
+`plan.PlannerOptions.Footpaths` in code. The Planner sets it on every borrow
+from the Searcher pool rather than once at construction — a pooled Searcher
+carries whatever the last borrower configured, and because the two strategies
+return identical journeys, a leak there would be invisible in every response
+and detectable only in the relaxation counts. `/health` reports the live
+strategy for the same reason: nothing in a route response reveals it.
+
 **Ties are reported, not smoothed over.** RAPTOR's objective is (arrival time,
 number of trips). When two trains reach a stop in the same minute the
 algorithm has no basis to prefer either, and which one it names depends on the
