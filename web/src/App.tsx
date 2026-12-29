@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Health, Journey, Stop } from "./lib/api";
-import { ApiError, api } from "./lib/api";
+import { ApiError, api, feedWarning } from "./lib/api";
 import { MapView, type PickTarget } from "./components/MapView";
 import { SearchPanel, type EndpointValue } from "./components/SearchPanel";
 import { JourneyList } from "./components/JourneyList";
@@ -10,6 +10,9 @@ import { isOnline, registerServiceWorker, watchConnectivity } from "./lib/pwa";
 export default function App() {
   const [stops, setStops] = useState<Stop[]>([]);
   const [health, setHealth] = useState<Health | null>(null);
+  // A timetable past its end date still answers, and the answers look exactly
+  // like good ones. This is the only thing in the UI that says otherwise.
+  const feedNote = feedWarning(health);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [from, setFrom] = useState<EndpointValue | null>(null);
@@ -155,6 +158,11 @@ export default function App() {
           />
         )}
 
+        {feedNote && (
+          <p className="hint stale" role="status">
+            {feedNote}
+          </p>
+        )}
         {!online && (
           <p className="hint offline">
             You are offline. Stations and the map are from the last time this

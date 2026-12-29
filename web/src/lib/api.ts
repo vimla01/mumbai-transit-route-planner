@@ -65,6 +65,39 @@ export interface Health {
   raptor_routes: number;
   walk_nodes: number;
   walk_edges: number;
+  /** "current" | "expiring_soon" | "expired" | "not_yet_started" | "unknown". */
+  feed_status?: string;
+  /** Last day the timetable claims to be good for, YYYY-MM-DD. */
+  feed_end_date?: string;
+  /** Whole days left, counting today. Negative once expired. */
+  feed_days_remaining?: number;
+}
+
+/** What to tell the user about the timetable's age, or null when it is fine.
+ *
+ * Kept here, next to the type it reads, because it is a rule about the data
+ * rather than about the layout -- and because being wrong about it is silent,
+ * which is the test-worthiness bar the rest of this file is held to.
+ */
+export function feedWarning(h: Health | null): string | null {
+  if (!h || !h.feed_status) return null;
+  const until = h.feed_end_date ?? "its end date";
+  const days = h.feed_days_remaining;
+  switch (h.feed_status) {
+    case "expired":
+      return `This timetable expired on ${until}. Journeys are still planned from it, but services may have changed since.`;
+    case "not_yet_started":
+      return `This timetable does not take effect until ${until}. Journeys shown are for a schedule that is not running yet.`;
+    case "expiring_soon":
+      // Only worth saying once it is nearly out. "Valid for 300 more days" is
+      // noise, and noise is what teaches people to ignore the banner that
+      // matters.
+      return days !== undefined && days >= 0
+        ? `This timetable expires on ${until}, in ${days} day${days === 1 ? "" : "s"}.`
+        : `This timetable expires on ${until}.`;
+    default:
+      return null;
+  }
 }
 
 /** The engine's own error shape. `code` is stable; `message` may be reworded. */

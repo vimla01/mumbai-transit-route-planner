@@ -134,6 +134,10 @@ type Feed struct {
 	// FeedVersion is the source timetable's own version stamp.
 	FeedVersion string
 
+	// Validity is the window the feed declares it is good for, in the
+	// agency's own timezone. See validity.go for why the engine cares.
+	Validity Validity
+
 	stopByID map[string]StopIdx
 }
 

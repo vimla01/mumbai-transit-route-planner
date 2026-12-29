@@ -32,6 +32,11 @@ type Builder struct {
 	transfers []string // "from,to,type,seconds"
 	walkNodes []walkNode
 	walkEdges []walkEdge
+
+	// Validity window and agencies. Empty unless Validity() is called, so the
+	// default fixture is a feed that declares no window.
+	start, end, timezone string
+	agencies             []string
 }
 
 // New starts a builder with a single Monday-to-Friday service called "WD".
@@ -123,6 +128,32 @@ func (b *Builder) trip(routeID, serviceID, tripID, mode string, calls []Call) *B
 }
 
 // Write renders the feed into a temporary directory and returns its path.
+// Validity declares a feed_info window, in the given IANA timezone, which is
+// also written to agency.txt. Both are left out entirely unless this is
+// called, so the default fixture exercises the "feed declares nothing" path.
+func (b *Builder) Validity(start, end, timezone string) *Builder {
+	b.start, b.end, b.timezone = start, end, timezone
+	b.agencies = append(b.agencies,
+		fmt.Sprintf("A%d,Test agency,https://example.invalid,%s", len(b.agencies)+1, timezone))
+	return b
+}
+
+// SecondAgency adds another agency with its own timezone, for the test that
+// a feed disagreeing with itself is rejected.
+func (b *Builder) SecondAgency(timezone string) *Builder {
+	b.agencies = append(b.agencies,
+		fmt.Sprintf("A%d,Other agency,https://example.invalid,%s", len(b.agencies)+1, timezone))
+	return b
+}
+
+func (b *Builder) feedInfo() string {
+	if b.start == "" && b.end == "" {
+		return "feed_publisher_name,feed_lang,feed_version\ntest,en,TEST\n"
+	}
+	return "feed_publisher_name,feed_lang,feed_version,feed_start_date,feed_end_date\n" +
+		fmt.Sprintf("test,en,TEST,%s,%s\n", b.start, b.end)
+}
+
 func (b *Builder) Write(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -142,7 +173,11 @@ func (b *Builder) Write(t *testing.T) string {
 			strings.Join(b.stopTimes, "\n") + "\n",
 		"transfers.txt": "from_stop_id,to_stop_id,transfer_type,min_transfer_time\n" +
 			strings.Join(b.transfers, "\n") + "\n",
-		"feed_info.txt": "feed_publisher_name,feed_lang,feed_version\ntest,en,TEST\n",
+		"feed_info.txt": b.feedInfo(),
+	}
+	if b.timezone != "" {
+		files["agency.txt"] = "agency_id,agency_name,agency_url,agency_timezone\n" +
+			strings.Join(b.agencies, "\n") + "\n"
 	}
 	if len(b.walkNodes) > 0 {
 		var nodes, edges strings.Builder

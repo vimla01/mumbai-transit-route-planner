@@ -31,6 +31,14 @@ type Options struct {
 	// one request cannot make the server do unbounded first/last-mile work.
 	MaxAccessStations int
 	MaxAccessMetres   float64
+
+	// Now supplies the current time, defaulting to time.Now.
+	//
+	// WHY IT IS INJECTABLE: /health reports whether the timetable has
+	// expired. Testing that against the real clock would mean either waiting
+	// for a date to arrive or writing a test that starts passing, or failing,
+	// on its own one morning. A clock argument makes the boundaries exact.
+	Now func() time.Time
 }
 
 // Defaults for Options.
@@ -41,6 +49,9 @@ const (
 )
 
 func (o Options) withDefaults() Options {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = DefaultTimeout
 	}
@@ -59,6 +70,9 @@ type Server struct {
 	log     *slog.Logger
 	opt     Options
 }
+
+// now is the server's clock, injectable for tests.
+func (s *Server) now() time.Time { return s.opt.Now() }
 
 // NewServer builds a server over an already-loaded network.
 func NewServer(planner *plan.Planner, log *slog.Logger, opt Options) *Server {
@@ -113,14 +127,40 @@ type healthResponse struct {
 	// it is here so a benchmark or a bug report records which one produced
 	// the timings, rather than someone having to infer it from the flags.
 	Footpaths string `json:"footpath_strategy"`
+
+	// ---- how far the timetable can be trusted ----
+	// A router serving an expired feed answers in exactly the same confident
+	// tone as one serving a current feed. These fields are the only thing
+	// that distinguishes them, so they are reported always, not only when
+	// something is wrong.
+	FeedStatus string `json:"feed_status"`
+	// FeedEndDate is the last day the feed declares itself good for, or
+	// empty when it declared no window.
+	FeedEndDate string `json:"feed_end_date,omitempty"`
+	// FeedDaysRemaining counts today in, and goes negative once expired.
+	FeedDaysRemaining *int `json:"feed_days_remaining,omitempty"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	feed := s.planner.Feed()
 	graph := s.planner.Graph()
+	validity := feed.Validity
+	feedStatus := validity.StatusAt(s.now())
+
+	// "degraded" already meant an incomplete walking network. An untrustworthy
+	// timetable belongs in the same bucket: both are "this answers, but not
+	// everything it says is sound", which is what a health check is for.
 	status := "ok"
-	if !s.planner.Coverage().Complete() {
+	if !s.planner.Coverage().Complete() || !feedStatus.OK() {
 		status = "degraded"
+	}
+
+	var endDate string
+	var daysRemaining *int
+	if validity.Declared() {
+		endDate = validity.End.Format("2006-01-02")
+		d := validity.DaysRemainingAt(s.now())
+		daysRemaining = &d
 	}
 	writeJSON(w, s.log, http.StatusOK, healthResponse{
 		Status:      status,
@@ -133,6 +173,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 		StopsWithWalkAccess: s.planner.Coverage().Covered,
 		Footpaths:           s.planner.FootpathStrategy().String(),
+
+		FeedStatus:        feedStatus.String(),
+		FeedEndDate:       endDate,
+		FeedDaysRemaining: daysRemaining,
 	})
 }
 

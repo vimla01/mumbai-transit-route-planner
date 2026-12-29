@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Stats reports what Load found, for logging and for the benchmark harness.
@@ -349,8 +350,24 @@ func Load(dir string, log *slog.Logger) (*Feed, Stats, error) {
 		return nil, st, err
 	}
 
-	if v, err := readFeedVersion(dir); err == nil {
-		f.FeedVersion = v
+	// ---- feed_info and agency: the validity window ----
+	// Neither is required to route, so a feed without them loads and reports
+	// FeedUnknown rather than failing. A feed with a BROKEN one does fail:
+	// an unparseable date or an unknown timezone is a build mistake, and
+	// guessing at it would be inventing the thing we refuse to invent.
+	loc, err := readAgencyTimezone(dir)
+	if err != nil {
+		return nil, st, err
+	}
+	f.Validity.Location = loc
+	if err := readFeedInfo(dir, f, loc); err != nil {
+		return nil, st, err
+	}
+	if f.Validity.Declared() {
+		log.Info("feed validity",
+			"start", f.Validity.Start.Format("2006-01-02"),
+			"end", f.Validity.End.Format("2006-01-02"),
+			"timezone", loc.String())
 	}
 
 	log.Info("loaded GTFS feed", st.LogAttrs()...)
@@ -556,13 +573,73 @@ func sortedByTime(fps []Footpath) []Footpath {
 	return fps
 }
 
-func readFeedVersion(dir string) (string, error) {
+// readAgencyTimezone returns the timezone every agency in the feed shares.
+//
+// GTFS requires all agencies in one feed to use the same timezone, so a feed
+// that breaks that rule is malformed and says so rather than having one
+// agency's clock silently win. A missing agency.txt is tolerated -- it is not
+// needed for routing -- and falls back to UTC.
+func readAgencyTimezone(dir string) (*time.Location, error) {
+	tbl, err := readTable(dir, "agency.txt")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return time.UTC, nil
+		}
+		return nil, err
+	}
+	name := ""
+	for _, row := range tbl.rows {
+		tz := tbl.get(row, "agency_timezone")
+		if tz == "" {
+			continue
+		}
+		if name != "" && tz != name {
+			return nil, fmt.Errorf(
+				"agency.txt: agencies disagree on the timezone (%s vs %s); "+
+					"GTFS requires one per feed", name, tz)
+		}
+		name = tz
+	}
+	if name == "" {
+		return time.UTC, nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("agency.txt: unknown agency_timezone %q: %w", name, err)
+	}
+	return loc, nil
+}
+
+// readFeedInfo fills in the version and the validity window.
+//
+// feed_info.txt is optional in GTFS, and so are its dates, so absence is not
+// an error. A date that will not parse IS one.
+func readFeedInfo(dir string, f *Feed, loc *time.Location) error {
 	tbl, err := readTable(dir, "feed_info.txt")
 	if err != nil {
-		return "", err
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	if len(tbl.rows) == 0 {
-		return "", fmt.Errorf("feed_info.txt: empty")
+		return nil
 	}
-	return tbl.get(tbl.rows[0], "feed_version"), nil
+	row := tbl.rows[0]
+	f.FeedVersion = tbl.get(row, "feed_version")
+
+	start, err := parseFeedDate(tbl.get(row, "feed_start_date"), loc)
+	if err != nil {
+		return fmt.Errorf("feed_info.txt: feed_start_date: %w", err)
+	}
+	end, err := parseFeedDate(tbl.get(row, "feed_end_date"), loc)
+	if err != nil {
+		return fmt.Errorf("feed_info.txt: feed_end_date: %w", err)
+	}
+	if !start.IsZero() && !end.IsZero() && end.Before(start) {
+		return fmt.Errorf("feed_info.txt: feed_end_date %s is before feed_start_date %s",
+			end.Format("2006-01-02"), start.Format("2006-01-02"))
+	}
+	f.Validity.Start, f.Validity.End = start, end
+	return nil
 }

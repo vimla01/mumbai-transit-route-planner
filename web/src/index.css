@@ -163,6 +163,16 @@ input:focus-visible, select:focus-visible, button:focus-visible {
   color: var(--accent-text);
 }
 
+/* The stale-timetable banner. Amber rather than red: the app still works and
+   the journeys are still correctly computed from the data it has -- what is
+   uncertain is whether the data still matches reality. Red would say
+   "broken", which would be a different and untrue claim. */
+.hint.stale {
+  border-left: 3px solid #b07d14;
+  padding-left: 9px;
+  color: var(--text);
+}
+
 /* Announced by a screen reader, absent for everyone else. clip-path rather
    than display:none or visibility:hidden, both of which also hide it from
    assistive technology, which would defeat the point. */

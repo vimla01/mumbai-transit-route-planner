@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "./api";
+import { ApiError, api, feedWarning } from "./api";
 
 /* The client is thin, but two of its decisions are load-bearing and silent
  * when wrong: which query parameters get sent, and which failures are turned
@@ -188,5 +188,89 @@ describe("ApiError", () => {
     const e = new ApiError({ code: "x", message: "boom" }, 400);
     expect(e.field).toBeUndefined();
     expect(e.requestId).toBeUndefined();
+  });
+});
+
+describe("feedWarning", () => {
+  const base = {
+    status: "ok",
+    feed_version: "20260417",
+    stops: 191,
+    trips: 3954,
+    raptor_routes: 387,
+    walk_nodes: 1,
+    walk_edges: 1,
+  };
+
+  it("says nothing about a current timetable", () => {
+    expect(feedWarning({ ...base, feed_status: "current", feed_days_remaining: 300 })).toBeNull();
+  });
+
+  it("says nothing when the feed declared no window", () => {
+    // Most third-party feeds have no dates. Warning about them would be
+    // noise, and noise is what teaches people to ignore the real banner.
+    expect(feedWarning({ ...base, feed_status: "unknown" })).toBeNull();
+    expect(feedWarning({ ...base })).toBeNull();
+  });
+
+  it("is null when health has not loaded", () => {
+    expect(feedWarning(null)).toBeNull();
+  });
+
+  it("names the date an expired timetable ran out", () => {
+    const msg = feedWarning({
+      ...base,
+      feed_status: "expired",
+      feed_end_date: "2027-04-17",
+      feed_days_remaining: -5,
+    });
+    expect(msg).toContain("expired on 2027-04-17");
+    // It must not claim the app is broken: the journeys are still correctly
+    // computed, they are just computed from old data.
+    expect(msg).toContain("still planned");
+  });
+
+  it("counts down when the timetable is nearly out", () => {
+    expect(
+      feedWarning({
+        ...base,
+        feed_status: "expiring_soon",
+        feed_end_date: "2027-04-17",
+        feed_days_remaining: 3,
+      }),
+    ).toContain("in 3 days");
+  });
+
+  it("uses the singular with one day left", () => {
+    expect(
+      feedWarning({
+        ...base,
+        feed_status: "expiring_soon",
+        feed_end_date: "2027-04-17",
+        feed_days_remaining: 1,
+      }),
+    ).toContain("in 1 day.");
+  });
+
+  it("still warns when the day count is missing", () => {
+    const msg = feedWarning({
+      ...base,
+      feed_status: "expiring_soon",
+      feed_end_date: "2027-04-17",
+    });
+    expect(msg).toContain("2027-04-17");
+    expect(msg).not.toContain("undefined");
+  });
+
+  it("warns about a feed that has not started yet", () => {
+    expect(
+      feedWarning({ ...base, feed_status: "not_yet_started", feed_end_date: "2028-01-01" }),
+    ).toContain("not running yet");
+  });
+
+  it("never prints a bare undefined when the end date is missing", () => {
+    for (const st of ["expired", "expiring_soon", "not_yet_started"]) {
+      expect(feedWarning({ ...base, feed_status: st })).not.toContain("undefined");
+    }
   });
 });

@@ -80,6 +80,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	// An expired timetable is not a reason to refuse to start -- Mumbai's
+	// suburban schedule changes slowly, and going dark on the expiry date
+	// helps nobody. It IS a reason to say so on stderr, before any answer
+	// goes out, and whether or not anyone is reading the structured log.
+	// stderr rather than the logger because -v defaults off, and this is
+	// precisely the thing that must not depend on a verbosity flag.
+	if status := feed.Validity.StatusAt(time.Now()); !status.OK() {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", feed.Validity.Describe(time.Now()))
+	} else if status == gtfs.FeedExpiringSoon {
+		fmt.Fprintf(os.Stderr, "notice: %s\n", feed.Validity.Describe(time.Now()))
+	}
+
 	if *serve {
 		runServer(feed, *feedDir, *addr, *cors, *timeout, fpStrategy, log)
 		return

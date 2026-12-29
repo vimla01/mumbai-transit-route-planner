@@ -3288,3 +3288,137 @@ forms, so ignoring `preventDefault` looks identical. You assert on the event
 itself: build it with `createEvent.keyDown`, dispatch it, and check
 `defaultPrevented`. That catches both forgetting to call it and calling it
 unconditionally, which would trap Tab in the field.
+
+---
+
+# Knowing when the timetable has gone stale
+
+## Concepts
+
+### An expired feed is the project's own failure mode
+
+`feed_info.txt` declares `feed_start_date` and `feed_end_date`: the window the
+publisher says the timetable is good for. Nothing in the engine read them.
+
+That matters more here than it would in most systems, because of what an
+expired feed looks like from outside. It does not error. It does not return
+nothing. It returns a journey with real stations, plausible times and a train
+number — computed correctly from data that stopped being true in April. This
+is the same shape as the two failures the project already refuses by design:
+the pipeline will not invent a timetable, and the service worker will not
+cache a journey plan. Both for the same reason — **a confident wrong answer is
+worse than a loud failure**, because the user cannot tell.
+
+### GTFS dates are calendar dates in the agency's timezone
+
+The subtle part. `feed_end_date: 20270417` is not an instant. It is a calendar
+date, and GTFS says service dates are interpreted in `agency_timezone` — which
+`agency.txt` declares, and which the loader had also never read.
+
+So "has this feed expired?" is a question about **today in Mumbai**, not today
+on whatever machine the server happens to run on:
+
+```
+2027-04-17 22:00 UTC  ==  2027-04-18 03:30 IST
+```
+
+A server comparing against its own UTC clock calls that feed current; in
+Mumbai it expired three and a half hours ago. A server in Los Angeles has the
+opposite bug and retires the feed most of a day early. The feed states which
+timezone it means, so the engine loads it and honours it.
+
+GTFS also requires every agency in one feed to share a timezone, so a feed
+that breaks that rule is malformed. Letting the first agency silently win
+would pick a clock for the other one.
+
+### The end date is inclusive
+
+A feed valid "to the 17th" is good for all of the 17th. Comparing `today`
+against the start of the end date retires every feed a day early, on every
+feed, forever — and it is the kind of bug that is invisible for 364 days a
+year. It gets its own test for exactly that reason.
+
+### Serve anyway, but say so — in three places
+
+The tempting design is to refuse to route on an expired feed. That is worse
+than the problem: Mumbai's suburban timetable changes slowly, a feed a week
+past its date is still almost entirely right, and a router that goes dark
+helps nobody.
+
+So the engine serves, and reports, in three places because three different
+people need to find out three different ways:
+
+| who | where | how |
+|---|---|---|
+| whoever started it | stderr at startup | `warning: feed EXPIRED 211 day(s) ago…` |
+| a monitor | `/health` | `status: degraded`, `feed_status`, `feed_days_remaining` |
+| a passenger | a banner in the web app | "This timetable expired on …" |
+
+stderr rather than the structured logger, because `-v` defaults to off and
+this is precisely the message that must not depend on a verbosity flag.
+
+The banner is amber, not red, and says journeys are *still planned from it*.
+Red would claim the app is broken, which is a different and untrue statement:
+the routing is correct, the data is old.
+
+### "I cannot tell" is not "something is wrong"
+
+`feed_info.txt` is optional in GTFS and its dates are optional within it, so a
+feed that declares no window is ordinary rather than faulty — most
+third-party feeds look like this. Treating unknown as degraded would mark all
+of them unhealthy and teach whoever reads the health check to ignore it.
+
+So `FeedUnknown` counts as OK, and the distinction is kept where it belongs:
+`feed_status` reports `"unknown"` explicitly for anyone who looks. Crying wolf
+is itself a bug.
+
+### Injecting the clock is what makes any of this testable
+
+Everything interesting about a validity window happens on two days of the
+year. A test that asserts "today is inside the window" passes for 364 days
+whatever the comparison is, including a wrong one.
+
+So `Validity.StatusAt(now)` takes the time as an argument and the API server
+takes an `Options.Now`. The tests then pin the boundaries exactly — the last
+valid day, the first invalid one, and 22:00 UTC on the changeover. The
+alternative is a test suite that starts failing on its own one morning in
+April 2027, which is the worst possible way to find out.
+
+## Likely interview questions
+
+**How does your router know its data is current?**
+It reads the validity window from `feed_info.txt` and compares it against
+today in the agency's timezone. The result goes to stderr at startup, into
+`/health` as `feed_status` and `feed_days_remaining`, and into a banner in the
+web app. Before this, an expired feed answered exactly like a current one.
+
+**Why does the timezone matter for a date comparison?**
+Because GTFS dates are calendar dates in `agency_timezone`, not instants. At
+22:00 UTC on the last valid day it is already tomorrow in Mumbai, so a
+UTC-only server keeps serving an expired feed for five and a half hours; a
+server in Los Angeles retires it most of a day early. The feed says which
+timezone it means.
+
+**Why not just refuse to serve an expired feed?**
+Because that is worse than the problem. The suburban timetable changes slowly,
+a feed a few days past its date is still nearly right, and going dark helps
+nobody. The right answer is to serve and be loud about it — which is also why
+the startup warning goes to stderr rather than through the logger, since `-v`
+defaults off.
+
+**What if a feed has no dates at all?**
+It reports `unknown` and stays healthy. The fields are optional in GTFS, so
+most third-party feeds have no window; marking them degraded would make the
+health check meaningless. Crying wolf is a bug in its own right.
+
+**How do you test something that depends on today's date?**
+Inject the clock. `StatusAt(now)` takes the time as an argument, so the tests
+pin the exact boundaries — the last valid day, the first invalid one, and the
+UTC/IST changeover hour. Otherwise the only honest test passes for 364 days a
+year and the suite starts failing by itself in 2027.
+
+**Which bug did writing it nearly introduce?**
+Two. The end date is inclusive, so comparing against the start of that day
+retires every feed a day early — invisible except on one day a year. And my
+first timezone test built its control case wrong, mixing IST-parsed dates with
+a UTC clock, which demonstrated a third bug rather than the one I meant.

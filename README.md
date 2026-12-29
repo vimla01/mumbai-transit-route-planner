@@ -30,6 +30,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | 8 | Mumbai Metro (lines 1, 3, 7+2A) | **done** — 68 metro stops in the feed, routable end to end |
 | — | Walk-graph coverage repair | **done** — 191 of 191 stations have street within 400 m |
 | — | Installable PWA (manifest, service worker, offline shell) | **done** |
+| — | Feed expiry: the engine knows how old its timetable is | **done** |
 | — | Footpath relaxation without a transitive closure | **done** — identical journeys, O(E) storage instead of O(V²) |
 | 9 | BEST buses (stretch) | **investigated, not built** — the source has no intermediate stop times, and a feed that does would blow the footpath closure up 217,000× |
 
@@ -194,11 +195,11 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 116 tests over the frontend. Most are pure logic — GTFS
+`make test-web` runs 125 tests over the frontend. Most are pure logic — GTFS
 clock formatting, the WCAG rule that picks badge text colour, the API client's
-query building and error handling, the service worker's caching policy, and
-the station combobox's keyboard rules — and cover the parts where being wrong
-is silent.
+query building and error handling, the service worker's caching policy, the station combobox's keyboard rules,
+and the rule that decides when to warn about a stale timetable — and cover
+the parts where being wrong is silent.
 
 One file is the exception to that rule and loads jsdom: the station field's
 ARIA wiring. Attributes like `aria-activedescendant` and `aria-expanded` *are*
@@ -263,6 +264,46 @@ reload happens exactly once.
 ships rather than a copy of its logic. All 7 mutations tried against it were
 caught — including the one that matters most, turning navigation cache-first,
 which only fails a test that has *both* a populated cache and a live network.
+
+## Knowing when the timetable has gone stale
+
+`feed_info.txt` declares the window the timetable is good for. Until now
+nothing checked it, and that is the project's own failure mode: **an expired
+feed answers in exactly the same confident tone as a current one.** The
+stations are real, the times are plausible, and the train was retimed in
+April. Nothing in a `/route` response can reveal it.
+
+The engine now reads the window — and reads it in the **agency's timezone**,
+which is the part that is easy to get wrong. GTFS dates are calendar dates in
+`agency_timezone`, not instants. At 22:00 UTC on a feed's last valid day it is
+already tomorrow in Mumbai, so a server comparing against its own UTC clock
+would keep serving an expired timetable for five and a half hours, and one in
+Los Angeles would retire it most of a day early.
+
+It is reported in three places, because an operator, a monitor, and a
+passenger all need to find out differently:
+
+```bash
+$ lokal -from ANDHERI -to CSMT            # stderr, before any answer
+warning: feed EXPIRED 211 day(s) ago, on 2026-06-01; journeys may be wrong
+
+$ curl -s localhost:8080/health
+  "status": "degraded",
+  "feed_status": "expired",
+  "feed_end_date": "2026-06-01",
+  "feed_days_remaining": -211
+```
+
+and a banner in the web app saying the timetable expired and that journeys are
+still planned from it.
+
+**It does not refuse to serve.** Mumbai's suburban timetable changes slowly,
+and a router that goes dark on its expiry date is strictly worse than one that
+answers and says how old its data is. Serve, and say so loudly, everywhere.
+
+**An undeclared window is `unknown`, not a fault.** `feed_info.txt` and its
+dates are both optional in GTFS, so most third-party feeds have no window.
+Marking them degraded would teach whoever reads the health check to ignore it.
 
 ## Removing the closure requirement
 
