@@ -142,6 +142,9 @@ input:focus-visible, select:focus-visible, button:focus-visible {
 .suggestions button:hover { background: var(--surface); }
 
 .when { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+/* The walking budget gets its own row: the panel is a narrow sidebar
+   and a third column would squeeze the time input below usable. */
+.when .field.wide { grid-column: 1 / -1; }
 
 .go {
   padding: 11px;

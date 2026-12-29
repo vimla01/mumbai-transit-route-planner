@@ -2508,3 +2508,68 @@ lines, not a sample — and exits non-zero if any line ever carries two times.
 I also mutation-tested the alarm, because my first version only ever ran
 against the real archive where the count is zero; a detector that has never
 seen a positive case isn't a detector.
+
+---
+
+# A server feature with no client is not shipped
+
+Full write-up: the walking budget is `docs/DATA_SOURCES.md` §8.3c and the
+entry above on bounding the footpath set.
+
+## Concepts
+
+### The gap between "the API supports it" and "a user can do it"
+
+The walking budget was built properly: measured on 387 reachable pairs,
+mutation-tested, documented, exposed as `max_transfer_walk`, and given a
+relaxation note for the case where every route needs a long walk. Then it sat
+there, because `web/src/lib/api.ts` never sent the parameter. The only way to
+reach a feature of the product was `curl`.
+
+Nothing was broken, no test failed, and the README described the parameter
+accurately — which is exactly why it went unnoticed. Worth a habit: when a
+request parameter is added, check both ends of the contract, because the
+server's tests cannot tell you the client never calls it.
+
+### `if (x)` is wrong when 0 is a value
+
+The existing client did `if (params.maxWalk) q.set(...)`, which is fine there
+because `max_walk` must be positive. Copying it for the budget would have
+been a bug: **0 means "no limit"**, so truthiness would silently drop the one
+setting a user picks deliberately, and the engine would apply its 2 km default
+instead. It reads as `!== undefined` for that reason.
+
+A good reminder that "falsy" and "unset" are different questions, and that
+copying a nearby line is how you get the right answer to the wrong one.
+
+### The leg with the least information was the one the feature is about
+
+The journey ribbon gave each segment a tooltip: `Walk ${metres(leg.metres)}`.
+But the engine stores footpaths as **seconds, not metres** — `Metres` is only
+filled in for the first mile, the last mile and a direct walk. So a transfer
+walk's tooltip evaluated to `"Walk "`, with the formatter returning `""` for
+`undefined`.
+
+That meant the single longest walk in a journey — a 68-minute transfer, the
+precise thing the budget exists to filter — had the emptiest tooltip on the
+page. The fix leads with duration, which every walk leg has, and appends the
+distance only when it is actually known rather than deriving it from seconds
+and presenting arithmetic as a measurement.
+
+## Likely interview questions
+
+**You built a walking budget and then found nobody could use it. How?**
+It was complete on the server — parameter, validation, relaxation note, tests
+— and the React client simply never sent the parameter. The server's tests
+pass regardless of whether a client calls it, so nothing failed. Now the
+control is in the panel and defaults to the engine's own 2 km, which I checked
+by diffing five queries with and without the parameter: identical.
+
+**Anything subtle in wiring it up?**
+Two things. The existing client used `if (params.maxWalk)` to decide whether
+to send a parameter, and for the budget 0 is a real value meaning "no limit" —
+truthiness would have dropped exactly the setting a user chose on purpose, and
+silently applied the default. And the ribbon tooltip read `leg.metres`, which
+footpath legs don't carry, so the longest walk in the journey had an empty
+tooltip. I used the duration instead rather than multiplying seconds by the
+walking speed, because that would be presenting arithmetic as a measurement.

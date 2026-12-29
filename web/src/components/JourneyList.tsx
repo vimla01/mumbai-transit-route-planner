@@ -61,7 +61,14 @@ export function JourneyList({ journeys, selected, onSelect }: Props) {
                     }}
                     title={
                       leg.kind === "walk"
-                        ? `Walk ${metres(leg.metres)}`
+                        // Duration first, because it is the only thing every
+                        // walk leg has. Transfer walks come from footpaths,
+                        // which the engine stores as seconds and not metres,
+                        // so `Walk ${metres(...)}` left the longest walk in
+                        // the journey with an empty tooltip.
+                        ? `Walk ${duration(leg.seconds)}${
+                            leg.metres ? ` · ${metres(leg.metres)}` : ""
+                          }`
                         : `${lineName(leg.line)} ${
                             leg.mode === "metro" ? "metro" : leg.service_class ?? ""
                           }`.trim()

@@ -175,6 +175,11 @@ A React + TypeScript + Leaflet front end in [web/](web/):
 - the journey drawn through its intermediate stations so it follows the
   railway; walking legs dashed, change points ringed
 - intermediate stops listed per leg, times past midnight marked `+1`
+- a **longest transfer walk** control (1 km / 2 km / 3 km / no limit) wired to
+  the engine's `max_transfer_walk`, defaulting to the same 2 km the engine
+  uses so the UI and `curl` answer alike. When every route needs a longer walk
+  than the budget allows, the server relaxes it and says so, and that note is
+  shown whether or not any journeys came back.
 
 ```bash
 make serve   # engine on :8080

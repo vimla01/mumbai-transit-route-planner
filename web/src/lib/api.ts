@@ -124,6 +124,8 @@ export const api = {
       depart: string;
       day: string;
       maxWalk?: number;
+      /** Longest single walking transfer, in metres. 0 disables the budget. */
+      maxTransferWalk?: number;
     },
     signal?: AbortSignal,
   ) => {
@@ -134,6 +136,11 @@ export const api = {
       day: params.day,
     });
     if (params.maxWalk) q.set("max_walk", String(params.maxWalk));
+    // Compared against undefined, not for truthiness: 0 is a real value here
+    // and means "no budget", which is the opposite of "unset".
+    if (params.maxTransferWalk !== undefined) {
+      q.set("max_transfer_walk", String(params.maxTransferWalk));
+    }
     return get<RouteResponse>(`/route?${q}`, signal);
   },
 };

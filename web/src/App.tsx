@@ -15,6 +15,9 @@ export default function App() {
   const [to, setTo] = useState<EndpointValue | null>(null);
   const [depart, setDepart] = useState("09:00");
   const [day, setDay] = useState("weekday");
+  // Metres. Mirrors the engine's own default so the first search from the UI
+  // and the first search from curl return the same thing.
+  const [maxTransferWalk, setMaxTransferWalk] = useState(2000);
   const [picking, setPicking] = useState<PickTarget>(null);
 
   const [journeys, setJourneys] = useState<Journey[]>([]);
@@ -51,7 +54,7 @@ export default function App() {
     setNote(null);
     try {
       const res = await api.route(
-        { from: from.value, to: to.value, depart, day },
+        { from: from.value, to: to.value, depart, day, maxTransferWalk },
         ac.signal,
       );
       setJourneys(res.journeys);
@@ -65,7 +68,7 @@ export default function App() {
     } finally {
       if (inFlight.current === ac) setBusy(false);
     }
-  }, [from, to, depart, day]);
+  }, [from, to, depart, day, maxTransferWalk]);
 
   const setEndpoint = useCallback((which: "from" | "to", v: EndpointValue | null) => {
     (which === "from" ? setFrom : setTo)(v);
@@ -128,12 +131,14 @@ export default function App() {
             to={to}
             depart={depart}
             day={day}
+            maxTransferWalk={maxTransferWalk}
             picking={picking}
             busy={busy}
             onChangeEndpoint={setEndpoint}
             onPickOnMap={setPicking}
             onChangeDepart={setDepart}
             onChangeDay={setDay}
+            onChangeMaxTransferWalk={setMaxTransferWalk}
             onSwap={swap}
             onSubmit={search}
           />
