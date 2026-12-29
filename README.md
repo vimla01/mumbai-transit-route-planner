@@ -29,6 +29,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | — | Docker image + GitHub Actions CI | **done** |
 | 8 | Mumbai Metro (lines 1, 3, 7+2A) | **done** — 68 metro stops in the feed, routable end to end |
 | — | Walk-graph coverage repair | **done** — 191 of 191 stations have street within 400 m |
+| 9 | BEST buses (stretch) | **investigated, not built** — the source has no intermediate stop times, and a feed that does would blow the footpath closure up 217,000× |
 
 ## What Phase 1 produces
 
@@ -340,7 +341,8 @@ cross-checked against the source's own coordinates.
 Reading guide:
 
 - [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) — every source, its licence, its
-  coverage, and five data-quality findings that shaped the design
+  coverage, the data-quality findings that shaped the design, and why buses
+  are a redesign rather than a download (§13)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module layout and the design
   decisions, with the reasoning
 - [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) — what the API does under

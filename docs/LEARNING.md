@@ -2394,3 +2394,117 @@ indistinguishable from the original in both. It only differs when some
 stations repair and one doesn't — which is precisely the case where the
 in-memory graph looks better than the file and writing it back caches a hole
 under a marker that claims to be current.
+
+---
+
+# Phase 9: the stretch goal that was an architecture problem
+
+Full write-up: `docs/DATA_SOURCES.md` §13.
+
+## Concepts
+
+### Percolation, and why "just lower the threshold" doesn't work
+
+Adding 9,482 bus stops to the footpath graph at the current 1,300 m cap puts
+**8,834 of 9,673 stops into one connected component**. Because RAPTOR needs
+the footpath set transitively closed, and closure makes every component a
+clique, that one component alone costs `n(n-1)` ≈ 78 million entries. Today
+the whole table is 362.
+
+The instinct is to lower the cap until the blob breaks up. Sweeping it shows
+why that fails — the transition is sharp:
+
+| cap | largest component | closure |
+|---|---|---|
+| 300 m | 482 | 1,287,626 |
+| 400 m | **4,336** | 22,333,840 |
+
+Between 300 m and 400 m the graph **percolates**: short-range links become
+dense enough that a giant component forms all at once. This is the standard
+behaviour of a random geometric graph, not an accident of Mumbai — below the
+critical radius you get a mist of small clusters, above it one blob, and the
+window in between is narrow.
+
+What makes it decisive here is *where* the threshold sits. Staying under it
+needs a cap near 200 m, and Lokal's metro-to-rail interchanges are 410 m
+(Andheri), 516 m (CSMT), 559 m (Churchgate), 781 m (Dadar). A single global
+cap cannot keep buses tractable and keep Metro connected. The parameter has
+to stop being global before the data can be added at all.
+
+### A stretch goal can be blocked by your own design, not by the data
+
+The brief filed buses under "data sourcing": find a feed, match the names,
+build it. Both halves of that turned out to be the easy part — a correctly
+licensed, current feed with 2.68 million stop times exists and is one `curl`
+away.
+
+The blocker is the footpath closure, which is an engine decision made in
+Phase 2 for 191 stations and never stress-tested at another scale. It is
+correct, it is load-bearing (§8.3 is the record of what breaks without it),
+and it has a hard ceiling nobody had measured.
+
+Lesson: when a feature looks like a data problem, check what it does to the
+invariants before going looking for the data. The measurement above took
+twenty minutes and is worth more than a half-built bus pipeline.
+
+### Obfuscation is not a format
+
+The bus files are stored as the bitwise complement of UTF-8 — `255 - b`. One
+line of Python undoes it. It stopped the data being found by `grep` and by
+nothing else; the project already decoded the rail half of the same archive
+without noticing the bus half was there.
+
+Worth saying plainly because the practical consequence is the opposite of the
+intent: the obfuscation did not protect the data, it just meant nobody checked
+whether the data was usable. It wasn't.
+
+### A report whose alarm has never been tested is not a safeguard
+
+`make bus-report` exists to say "this archive still has only one time per
+trip" — the fact the whole Phase 9 conclusion rests on. The first round of
+mutation testing caught five mutants and missed three, and two of the misses
+were the ones that mattered: zeroing the counter, and making the
+"shape changed" branch unreachable. Both left every test green.
+
+The reason is that all my tests used the real archive, where the answer is
+always zero. A detector tested only on inputs where it should stay quiet
+proves nothing. The fix was to build a synthetic archive containing
+`"06:00 AM A - 06:45 AM B"` — a trip line with a running time — and assert the
+report *fails*. That is the test that makes the other ones mean something.
+
+## Likely interview questions
+
+**Why are there no buses in a Mumbai transit planner?**
+Two reasons, and only the second is interesting. The source I already had
+turned out to contain six bus operators and 95,611 trips — but one clock time
+per trip, when the bus leaves its first stop, and nothing else. No arrival, no
+running time. Route 1 has 43 stops and the source states one of the 43 times,
+so GTFS stop_times would be 98% invented. A licensed community feed with real
+stop times does exist. Adding it breaks my footpath design.
+
+**How does it break it?**
+RAPTOR needs the footpath set transitively closed, and closure turns each
+connected component into a clique. With 191 stations my largest component is
+10 and the whole table is 362 entries. Adding 9,482 bus stops puts 8,834 of
+them in one component, and the closure is 78 million entries — in a table that
+RAPTOR scans from every marked stop on every round.
+
+**So lower the walking cap?**
+I measured that. The graph percolates between 300 m and 400 m: the largest
+component goes 482 → 4,336 for a 100 m change. To stay below the transition I'd
+need about 200 m, and my metro interchanges are 410 to 781 m — so Metro would
+stop connecting to the suburban network. One global cap can't do both jobs.
+
+**What would you actually do?**
+Make the cap stop being global, or stop needing the closure. Per-mode caps,
+or clustering a pair of bus shelters into one node before closing, or a RAPTOR
+variant that relaxes footpaths without the closure precondition. All three are
+redesigns of the part the oracle currently proves correct, so I wrote the
+measurement down and left the decision open rather than half-building it.
+
+**How do you know the "one time per trip" finding is still true?**
+`make bus-report` counts it across every blob of every operator — 95,611 trip
+lines, not a sample — and exits non-zero if any line ever carries two times.
+I also mutation-tested the alarm, because my first version only ever ran
+against the real archive where the count is zero; a detector that has never
+seen a positive case isn't a detector.
