@@ -87,21 +87,38 @@ class CandidateTest(unittest.TestCase):
 class ClosureTest(unittest.TestCase):
     def test_direct_paths_are_one_hop(self):
         closed = transitive_closure({("A", "B"): 300.0})
-        self.assertEqual(closed[("A", "B")], (300.0, 1))
+        self.assertEqual(closed[("A", "B")], (300.0, walk_seconds(300.0), 1))
 
     def test_two_hop_path_is_added(self):
         # RAPTOR relaxes footpaths once per round, so A->C must exist as its
         # own entry or walking A->B->C would cost a spurious transfer.
         closed = transitive_closure({("A", "B"): 300.0, ("B", "C"): 400.0})
         self.assertIn(("A", "C"), closed)
-        self.assertEqual(closed[("A", "C")], (700.0, 2))
+        metres, seconds, hops = closed[("A", "C")]
+        self.assertEqual((metres, hops), (700.0, 2))
+        self.assertEqual(seconds, walk_seconds(300.0) + walk_seconds(400.0))
+
+    def test_a_closure_entry_equals_the_sum_of_its_legs(self):
+        # THE INVARIANT THE ENGINE DEPENDS ON. RAPTOR may relax the closed set
+        # or run a Dijkstra over the direct edges alone; both must agree to the
+        # second. Closing over metres and converting once at the end breaks
+        # this, because each leg's seconds are rounded UP individually -- the
+        # closure would then promise a walk faster than its own legs.
+        legs = {("A", "B"): 333.3, ("B", "C"): 444.4, ("C", "D"): 555.5}
+        closed = transitive_closure(legs)
+        chain = sum(walk_seconds(m) for m in legs.values())
+        self.assertEqual(closed[("A", "D")][1], chain)
+        # And it is strictly worse than rounding the total once, which is the
+        # price of consistency: assert it rather than let it drift unnoticed.
+        self.assertGreater(chain, walk_seconds(sum(legs.values())))
 
     def test_closure_prefers_the_shorter_route(self):
         closed = transitive_closure(
             {("A", "B"): 300.0, ("B", "C"): 400.0, ("A", "C"): 900.0}
         )
         # Going via B is 700 m, shorter than the 900 m direct path.
-        self.assertEqual(closed[("A", "C")], (700.0, 2))
+        metres, _, hops = closed[("A", "C")]
+        self.assertEqual((metres, hops), (700.0, 2))
 
     def test_closure_is_idempotent(self):
         once = transitive_closure({("A", "B"): 300.0, ("B", "C"): 400.0})
