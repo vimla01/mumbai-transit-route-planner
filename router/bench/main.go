@@ -67,6 +67,7 @@ func main() {
 	writeMachine(w, feed, stats)
 
 	runTransit(w, feed, *n)
+	runFootpaths(w, feed, *n)
 	runAllocations(w, feed)
 
 	graph, gerr := walk.Load(*feedDir)
@@ -232,6 +233,72 @@ func runTransit(w func(string, ...any), feed *gtfs.Feed, n int) {
 		w("> above is not meaningful. Investigate before reading the timings.\n")
 	}
 	w("\n")
+}
+
+// runFootpaths compares the two ways of computing a round's walking phase.
+//
+// WHY THIS IS HERE AND NOT JUST IN A TEST
+// The oracle proves the two strategies answer identically. That makes the
+// timing comparison meaningful, and it is the only thing that does. What this
+// measures is the price of dropping the precomputed closure -- and the point
+// of the exercise is NOT that the Dijkstra is faster. It will not be, on 191
+// stations: a closure scan is a flat array walk and a Dijkstra is a heap. The
+// point is what the closure costs to HAVE, which the "footpath entries" row
+// shows, and which is what rules buses out (docs/DATA_SOURCES.md 10.3).
+func runFootpaths(w func(string, ...any), feed *gtfs.Feed, n int) {
+	queries := randomQueries(feed, n)
+
+	run := func(mode raptor.FootpathStrategy) (sample, counter) {
+		s := raptor.NewSearcher(feed)
+		s.SetFootpathStrategy(mode)
+		for _, q := range queries[:min(20, len(queries))] {
+			_, _ = s.Search(raptor.Query{Origin: q.origin, Destination: q.dest, Departure: q.depart, Day: q.day})
+		}
+		var t sample
+		var relaxed counter
+		for _, q := range queries {
+			start := time.Now()
+			res, err := s.Search(raptor.Query{Origin: q.origin, Destination: q.dest, Departure: q.depart, Day: q.day})
+			t.add(time.Since(start))
+			if err == nil {
+				relaxed.add(res.Stats.FootpathsRelaxd)
+			}
+		}
+		return t, relaxed
+	}
+
+	// Interleaved would be fairer against thermal drift, but each strategy
+	// needs its own warm Searcher; the runs are seconds apart on a quiet
+	// machine, which docs/BENCHMARKS.md already requires.
+	closT, closR := run(raptor.ClosureFootpaths)
+	dijT, dijR := run(raptor.DijkstraFootpaths)
+
+	w("\n## Footpath strategy: precomputed closure vs on-demand Dijkstra\n\n")
+	w("Same %d queries as above, same feed, run with each strategy. The Phase 3\n", len(queries))
+	w("oracle checks the two produce identical journeys, so these timings\n")
+	w("compare two implementations of one answer.\n\n")
+
+	w("| | closure | Dijkstra | ratio |\n|---|---|---|---|\n")
+	w("| median | %s us | %s us | %.2fx |\n", micros(closT.median()), micros(dijT.median()), ratio(dijT.median(), closT.median()))
+	w("| p95 | %s us | %s us | %.2fx |\n", micros(closT.p95()), micros(dijT.p95()), ratio(dijT.p95(), closT.p95()))
+	w("| p99 | %s us | %s us | %.2fx |\n", micros(closT.p99()), micros(dijT.p99()), ratio(dijT.p99(), closT.p99()))
+	w("| mean | %s us | %s us | %.2fx |\n", micros(closT.mean()), micros(dijT.mean()), ratio(dijT.mean(), closT.mean()))
+	w("\n")
+
+	w("| | closure | Dijkstra |\n|---|---|---|\n")
+	w("| footpath entries the feed must hold | %d | %d |\n", len(feed.Footpaths), len(feed.DirectFootpaths))
+	w("| footpath edges relaxed per query | %.0f | %.0f |\n", closR.perQuery(), dijR.perQuery())
+	w("\n")
+	w("The closure stores %.1fx the edges to save ", float64(len(feed.Footpaths))/float64(max(1, len(feed.DirectFootpaths))))
+	w("the heap. That trade is good at this size and gets worse quadratically:\n")
+	w("a component of n stops needs n(n-1) entries.\n\n")
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // runAllocations measures memory per query.

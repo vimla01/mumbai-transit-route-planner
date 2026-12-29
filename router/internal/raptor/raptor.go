@@ -220,6 +220,17 @@ type Searcher struct {
 	zeroChange []bool
 	// targets is this query's egress set, cached for the pruning bound.
 	targets []Access
+
+	// footpaths selects the walking phase. The zero value is ClosureFootpaths,
+	// so an unconfigured Searcher behaves exactly as it always did.
+	footpaths FootpathStrategy
+
+	// Scratch for DijkstraFootpaths. walkFrom/walkDepart need no clearing
+	// between rounds: every entry is written when a stop is seeded or
+	// improved, and read only after that write.
+	walkHeap   []walkItem
+	walkFrom   []gtfs.StopIdx
+	walkDepart []gtfs.Seconds
 }
 
 // changeTime is the interchange time charged before boarding at p.
@@ -268,6 +279,8 @@ func (s *Searcher) resize(maxRounds int) {
 		s.best = make([]gtfs.Seconds, n)
 		s.inMarked = make([]bool, n)
 		s.zeroChange = make([]bool, n)
+		s.walkFrom = make([]gtfs.StopIdx, n)
+		s.walkDepart = make([]gtfs.Seconds, n)
 		s.queuedAt = make([]int32, len(s.feed.Routes))
 		s.rounds = maxRounds + 1
 	}
@@ -455,40 +468,6 @@ func (s *Searcher) scanRoute(k int, r gtfs.RouteIdx, startPos int32, q Query, st
 				currentTrip = ti
 				boardPos = pos
 				stats.TripBoardings++
-			}
-		}
-	}
-}
-
-// relaxFootpaths walks from every stop improved this round.
-//
-// It reads a SNAPSHOT of the newly marked stops and does not chain: a stop
-// reached by walking is not itself used as a walk origin in the same pass.
-// That is why the footpath set must be transitively closed (see
-// docs/DATA_SOURCES.md 8.3) -- without closure, a two-leg walk would be
-// deferred to the next round and counted as a trip the traveller never took.
-func (s *Searcher) relaxFootpaths(k int, _ Query, stats *Stats) {
-	f := s.feed
-	snapshot := len(s.markedNext)
-	for i := 0; i < snapshot; i++ {
-		p := s.markedNext[i]
-		base := s.tau[k][p]
-		if base == gtfs.Invalid {
-			continue
-		}
-		for _, fp := range f.FootpathsFrom(p) {
-			stats.FootpathsRelaxd++
-			cand := base + fp.Seconds
-			if cand < s.tau[k][fp.To] && cand < s.targetBound() {
-				s.tau[k][fp.To] = cand
-				s.best[fp.To] = cand
-				s.hops[k][fp.To] = hop{
-					kind:     hopWalk,
-					from:     p,
-					departAt: base,
-					arriveAt: cand,
-				}
-				s.mark(fp.To)
 			}
 		}
 	}

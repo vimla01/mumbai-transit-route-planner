@@ -30,6 +30,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | 8 | Mumbai Metro (lines 1, 3, 7+2A) | **done** — 68 metro stops in the feed, routable end to end |
 | — | Walk-graph coverage repair | **done** — 191 of 191 stations have street within 400 m |
 | — | Installable PWA (manifest, service worker, offline shell) | **done** |
+| — | Footpath relaxation without a transitive closure | **done** — identical journeys, O(E) storage instead of O(V²) |
 | 9 | BEST buses (stretch) | **investigated, not built** — the source has no intermediate stop times, and a feed that does would blow the footpath closure up 217,000× |
 
 ## What Phase 1 produces
@@ -253,6 +254,70 @@ reload happens exactly once.
 ships rather than a copy of its logic. All 7 mutations tried against it were
 caught — including the one that matters most, turning navigation cache-first,
 which only fails a test that has *both* a populated cache and a live network.
+
+## Removing the closure requirement
+
+RAPTOR's footpath pass does not chain: a stop reached by walking is not then
+used as a walk origin in the same pass. That is why the footpath set has to be
+*transitively closed* — otherwise a two-leg walk slips into the next round and
+gets counted as a train change that never happened.
+
+Closure is quadratic. A connected component of n stops becomes a clique with
+n(n−1) entries: 362 for 191 rail stations, and **78,499,808** measured for a
+9,673-stop bus feed. That, not data sourcing, is what put buses out of scope.
+
+The engine now has a second way to do it, selected by
+`raptor.FootpathStrategy`:
+
+- `ClosureFootpaths` (default) — scan the closed set. RAPTOR as published.
+- `DijkstraFootpaths` — a multi-source Dijkstra over the *directly routed*
+  edges, seeded with the stops improved this round.
+
+Chaining is what Dijkstra does anyway, so the property the closure was
+precomputed to supply comes for free and the feed no longer needs it at all.
+
+**They are held to the oracle standard, not to "looks right".** The two must
+produce identical journeys — leg for leg, not merely equal arrival times — on
+1000 seeded queries over the real feed and 1000 over a generated network, so
+CI checks it with no data present.
+
+That comparison found a real bug on its first run. The pipeline closed the
+footpath set over **metres** and converted once at the end; the engine sums
+**per-edge seconds**, each rounded up. So 166 of 362 closure entries claimed a
+walk 1–3 seconds faster than the legs they were composed of — the feed
+contained its own counterexample, and had since Phase 2:
+
+```
+ANDHERI -> METRO_WESTERN_EXP_HIGHWAY         1118 s   (closure said)
+ANDHERI -> ... -> METRO_WESTERN_EXP_HIGHWAY  1119 s   (its own legs said)
+```
+
+Nothing had noticed because the closure was the only footpath set anything
+read. The pipeline now closes over whole seconds, and the 138-in-1000 query
+disagreement went to **zero**.
+
+One query in 1000 still differs, and the test says so rather than hiding it: a
+different train is named on one leg — 12:11 instead of 12:12, both reaching
+Kurla at 12:17. RAPTOR's objective is (arrival, trips), which does not
+distinguish them. That is classified as a **tie** and counted separately,
+because a tolerance wide enough to swallow it would swallow a regression too.
+
+The Dijkstra is **not** faster here — roughly 5–10% slower at the median, which
+is what a heap costs against a flat array scan at this size. The storage is the
+point:
+
+| | closure | Dijkstra |
+|---|---|---|
+| footpath entries the feed must hold | 362 | 152 |
+| footpath edges relaxed per query | 255 | 150 |
+
+`make bench` emits this comparison; run it on an idle machine, as
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) requires.
+
+This removes the quadratic-storage objection to buses. It does not make buses
+possible on its own — the source archive still has no intermediate stop times
+and the per-mode cap problem is untouched. See
+[docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) §13.7.
 
 ## What the load test produces
 

@@ -558,6 +558,48 @@ RAPTOR silently loses journeys that are comfortably inside the budget.
 So closure is not a formality to be optimised around. It is the precondition
 that makes one label per stop sufficient.
 
+#### 8.3d Closure is priced in seconds, because the engine relaxes seconds
+
+The closure was originally computed over **metres** — Floyd-Warshall on
+distances, with `walk_seconds()` applied once to the total. That is the more
+accurate physical estimate, and it quietly contradicted the feed's own direct
+edges.
+
+`walk_seconds()` rounds **up**, per edge. A three-hop closure entry priced from
+metres is therefore up to two seconds faster than the sum of the three edges it
+is composed of. On the real feed, **166 of 362 entries** disagreed with their
+own legs by 1–3 seconds. The feed asserted both of these:
+
+    ANDHERI -> METRO_WESTERN_EXP_HIGHWAY          1118 s   (closure entry)
+    ANDHERI -> ... -> METRO_WESTERN_EXP_HIGHWAY   1119 s   (its own direct legs)
+
+Nothing noticed, because nothing ever walked the legs: the closure was the only
+footpath set the engine read. It surfaced the moment `raptor.DijkstraFootpaths`
+(docs/ARCHITECTURE.md) gave the engine a second way to compute the same
+quantity — the two strategies disagreed on **138 of 1000** queries, every one
+of them by a second or two.
+
+The closure now runs Floyd-Warshall over whole seconds and carries metres along
+the chosen path for reporting. Entries get at most a couple of seconds more
+pessimistic; in exchange the feed is consistent with itself, and the
+disagreement went to zero.
+
+**The general lesson.** Two representations of one quantity agree only if they
+are derived under the same rounding. A precomputed table and the thing it
+precomputes are two representations. The bug was not in either algorithm — both
+were correct about what they computed — it was in the assumption that
+`round(a + b)` and `round(a) + round(b)` are the same number.
+
+#### 8.3e Why the Dijkstra strategy does not need any of this
+
+§8.3c's worked case fails because "a stop reached on foot cannot be walked from
+again" — the snapshot in `relaxFootpathsClosure` deliberately does not chain.
+`relaxFootpathsDijkstra` does chain: a stop improved by walking goes back on the
+frontier and is walked from, within the same round and charging no trip. That
+is precisely the property the closure was precomputed to supply, so the
+Dijkstra strategy needs no closure, and the §8.3b quadratic blow-up does not
+apply to it.
+
 **The fix that works: budget the advice, not the data.** The footpath set stays
 fully closed, so the search keeps every guarantee. The budget is applied to the
 journeys that come out, in `router/internal/plan`:
@@ -1305,3 +1347,34 @@ currently proves correct, so none of them is a small change.
 **Buses are therefore out of scope until that redesign is chosen.** The
 decoder, the report and this measurement stay in the repo so the decision can
 be revisited with evidence instead of guesses.
+
+### 13.7 Update: the third option is now built
+
+The third option above — dropping the closure requirement — is implemented as
+`raptor.DijkstraFootpaths` (docs/ARCHITECTURE.md, "Two footpath strategies,
+one answer"). It relaxes a round's footpaths with a multi-source Dijkstra over
+the directly routed edges instead of scanning the closed set, so the feed no
+longer has to hold the closure at all.
+
+It is verified to the same standard as the rest of the engine: identical
+journeys to the closure strategy on 1000 seeded queries over the real feed and
+1000 over the generated network, with the single tie documented there. Building
+it also exposed a latent inconsistency in this pipeline — the closure was
+priced in metres while the engine relaxes whole seconds, so 166 of 362 entries
+claimed a walk 1–3 seconds faster than their own legs. That is fixed (§8.3).
+
+**What this does and does not unblock.** It removes the *quadratic storage*
+objection, which was the hard one: the engine no longer needs 78,499,808
+footpath entries to route over a bus feed. The remaining objections from
+§13.1–13.4 stand untouched and are each sufficient on their own:
+
+1. The archive in `data/raw/` still has no intermediate stop times.
+2. A licensed feed that does exist (croyla/mumbai-gtfs, MIT-0) would still add
+   9,482 stops and 2,683,250 stop_times, which is a different performance
+   question this measurement says nothing about.
+3. The per-mode cap problem (§13.5) is unchanged: 200 m fragments the bus
+   network, 1,300 m is needed for the metro interchanges.
+
+So buses remain out of scope. The difference is that they are now blocked on
+work that has been measured rather than on a design that could not be made to
+work at all.

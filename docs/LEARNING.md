@@ -2899,3 +2899,232 @@ bottom of a `100vh` layout hides under the address bar. `100dvh` tracks the
 real current height. `height: 100%` stays as the fallback for browsers without
 `dvh`, and `env(safe-area-inset-*)` handles notches — which only reports
 anything if the viewport meta sets `viewport-fit=cover`.
+
+---
+
+# Removing RAPTOR's closure requirement
+
+## Concepts
+
+### Why RAPTOR needs transitively closed footpaths at all
+
+RAPTOR keeps one label per (stop, round): the earliest arrival. Its footpath
+phase reads a snapshot of the stops improved this round and walks out of each
+one, deliberately without chaining — a stop reached *by walking* is not then
+used as a walk origin in the same pass.
+
+That restriction is what forces closure. If you can walk A→B and B→C but the
+feed holds no A→C entry, the two-leg walk gets deferred to the next round, and
+a round is a trip. RAPTOR would report a transfer the traveller never made.
+
+So the pipeline precomputes every stop-to-stop walking distance. The cost:
+**a connected component of n stops becomes a clique with n(n−1) entries.**
+
+### That cost is why buses were out of scope
+
+At 191 rail stations the closure is 362 entries and nobody cares. The Phase 9
+bus investigation measured what happens at bus scale: 9,673 stops at a 1,300 m
+cap gave 41 components, the largest holding 8,834 stops, and a closure of
+**78,499,808 entries**. Lowering the cap to 200 m fixes that and breaks every
+metro interchange (Andheri 410 m, CSMT 516 m, Dadar 781 m).
+
+The conclusion then was that buses needed a redesign, and it listed three
+candidates. The third was "drop the closure requirement and use a RAPTOR
+variant that relaxes footpaths differently". This chapter is that one.
+
+### The variant: Dijkstra instead of a scan
+
+Replace the snapshot-and-scan with a **multi-source Dijkstra over the direct
+edges**, seeded with the stops improved this round and their arrival times.
+
+Chaining is no longer a problem to be designed around; it is simply what
+Dijkstra does: a stop improved by walking goes back on the frontier and is
+walked from again, inside the same round, charging no trip. That is exactly
+the property the closure was precomputed to provide — so the closure is no
+longer needed, and the feed stores O(E) edges instead of O(V²).
+
+```
+closure:   for each marked stop p:  for each fp in closed(p):  relax
+dijkstra:  seed heap with marked stops;  pop-min, relax direct edges, push
+```
+
+### The subtlety that keeps the output identical
+
+A Dijkstra naturally records the *predecessor*: the stop the path came
+through. Do that and a two-leg walk reconstructs as two walk legs, where the
+closure reports one. The arrival times would match and every journey would
+*look* different.
+
+So the relaxation carries the **walk origin** — the stop where walking began —
+rather than the predecessor, along with the time it was reached. One walk, one
+leg, same as the closure. This is a reporting decision, not an algorithmic
+one, and it is what makes the two strategies comparable field by field instead
+of only on arrival time.
+
+### The bug this found: round(a+b) ≠ round(a)+round(b)
+
+The first comparison run disagreed on **138 of 1000** queries. Not by minutes —
+by one to three seconds.
+
+The pipeline closed the footpath set over **metres** (Floyd-Warshall on
+distances) and converted the total to seconds once at the end. The engine
+relaxes **whole seconds**, each rounded up per edge. So a three-hop closure
+entry was up to two seconds faster than the three edges it was made of. The
+feed contained its own counterexample:
+
+```
+ANDHERI -> METRO_WESTERN_EXP_HIGHWAY         1118 s   (closure says)
+ANDHERI -> ... -> METRO_WESTERN_EXP_HIGHWAY  1119 s   (its own legs say)
+```
+
+166 of 362 entries were like this. Nothing had ever noticed, because until now
+the closure was the *only* footpath set anything read — there was no second
+opinion to contradict it. Closing over seconds instead dropped the
+disagreement to zero and cost a couple of seconds of pessimism on long walks.
+
+The general shape is worth remembering: **a precomputed table and the thing it
+precomputes are two representations of one quantity, and they agree only if
+they round at the same point.** Neither algorithm was wrong. The assumption
+that `round(a+b)` equals `round(a)+round(b)` was.
+
+### Ties, and why they are counted rather than tolerated
+
+After the fix, one query in 1000 still differed. Same arrival, same transfers,
+same walking time, same stops — a different *train* named on one leg, 12:11
+versus 12:12, both reaching Kurla at 12:17.
+
+That is not a bug. RAPTOR's objective is (arrival time, number of trips); two
+trains arriving in the same minute are indistinguishable to it, and which one
+wins depends on the order stops were marked — which is precisely what changing
+the footpath strategy changes.
+
+The tempting fix is a tolerance: compare arrival times only. That is worse
+than useless, because a tolerance wide enough to swallow this would also
+swallow a real regression. So the test classifies instead:
+
+- **identical** — every observable field matches,
+- **tied** — the optimality fields match exactly and only the named trip
+  differs, which the objective does not define,
+- **differs** — anything else, and the test fails.
+
+Result: 0 differs, 1 tie on the real feed, 0 ties on the generated one. The
+tie is logged with both journeys so it can be read rather than trusted.
+
+### The honest benchmark result
+
+The Dijkstra is **slower** here, by roughly 5–10% at the median across repeated
+runs, and that is expected: a closure scan is a flat array walk, a Dijkstra is
+a binary heap, and at 191 stations there is nothing for the asymptotics to bite
+on. The stable, load-independent counters are the interesting ones:
+
+| | closure | Dijkstra |
+|---|---|---|
+| footpath entries the feed must hold | 362 | 152 |
+| footpath edges relaxed per query | 255 | 150 |
+
+So the trade is explicit: the closure stores 2.4× the edges to avoid a heap.
+At this size that is a good deal. It stops being one quadratically.
+
+The heap is a hand-written binary min-heap rather than `container/heap`,
+because that interface boxes every item and shows up as allocations in a loop
+the Phase 6 benchmarks measure in microseconds.
+
+### What the mutation round proved, including where it couldn't
+
+Nine mutations were run against the new relaxation. Six died. The three that
+lived are the interesting part, because all three are *performance* mutations
+and the correctness oracle is structurally blind to them:
+
+| mutation | answers | footpath edges relaxed/query |
+|---|---|---|
+| (as written) | — | 150 |
+| drop the stale-entry skip | unchanged | 167 |
+| scramble the heap order | unchanged | 160 |
+| drop the heap reset between rounds | unchanged | 150 |
+| drop target pruning in the walk phase | unchanged | 150 |
+| relax the **closed** set instead of the direct edges | unchanged | 373 |
+
+Three lessons came out of that table, and none of them were visible from the
+green test run:
+
+**The heap's order is a performance property; its completeness is a
+correctness one.** Pushing on every improvement makes the relaxation
+label-correcting: hand entries back in the wrong order and an under-relaxed
+stop is simply improved and pushed again. Lose an entry, though, and journeys
+disappear. That is why "pop an arbitrary element" died and "compare the wrong
+way" did not — so the heap got its own unit test, as a data structure, which
+is the right tool for a property the oracle cannot see.
+
+**Two lines were not earning their keep, and the comments now say so.** The
+heap reset is provably redundant (the drain loop empties it) and the
+walk-phase target-pruning bound never fires on this network. Both stay — one
+as insurance against a future early exit, one because it may bite on a denser
+graph — but a comment claiming they were load-bearing would have been a lie
+the next reader would believe.
+
+**One survivor was a feature.** Relaxing the closed set instead of the direct
+edges gives identical answers at 2.5× the edges, because every closure edge is
+itself a shortest path. That is exactly the fallback the loader takes on a feed
+with no `lokal_hops` column — somebody else's GTFS. Its survival is the
+evidence that the fallback is safe, so the number is now in the comment that
+makes the claim.
+
+## Likely interview questions
+
+**Why does RAPTOR need transitively closed footpaths?**
+Because its footpath pass does not chain — a stop reached by walking is not a
+walk origin in the same pass. Without closure, a two-leg walk is deferred to
+the next round, and a round is a trip, so the engine reports a transfer that
+never happened. Closure is the precondition that makes one label per stop
+enough.
+
+**What does closure cost, and when does that matter?**
+A component of n stops becomes a clique: n(n−1) entries. 362 for 191 rail
+stations. Measured at 78,499,808 for a 9,673-stop bus feed, in one component
+of 8,834. That is what put buses out of scope — not data sourcing.
+
+**How did you remove the requirement?**
+Relax the round's footpaths with a multi-source Dijkstra over the directly
+routed edges, seeded with the stops improved this round. Chaining is what
+Dijkstra does, so the property closure was precomputed to supply comes for
+free, and the feed stores O(E) edges instead of O(V²).
+
+**How do you know the new strategy is correct?**
+The same way RAPTOR is known to be correct: a second implementation and 1000
+seeded queries. The two strategies must produce identical journeys, leg for
+leg, not merely equal arrival times — on the real feed and on a generated
+network so CI checks it without data.
+
+**Did that find anything?**
+Yes, immediately: 138 of 1000 queries disagreed by one to three seconds. The
+pipeline closed over metres and rounded once; the engine sums per-edge seconds
+each rounded up. 166 of 362 closure entries claimed a walk faster than their
+own legs. Fixed by closing over seconds. It had been latent since Phase 2 and
+was unfindable with one implementation.
+
+**You still have one query that differs. Why is that acceptable?**
+It is a tie in the objective: same arrival, same transfers, same walk, a
+different train at 12:11 instead of 12:12 both arriving 12:17. RAPTOR has no
+basis to prefer either. I classify it as a tie and count it rather than
+widening the comparison to a tolerance, because a tolerance that hid this
+would also hide a regression.
+
+**Is the new strategy faster?**
+No — about 5–10% slower at the median on this network, which is what I expected
+and what I measured rather than assumed. A flat scan beats a heap at 191
+stations. What changes is storage: 152 edges instead of 362, growing linearly
+with density instead of quadratically with component size.
+
+**A mutation survived. Doesn't that mean your tests are weak?**
+It depends which mutation. Three survived here and all three were performance
+changes that provably do not alter any answer — I measured each one's effect on
+relaxation count to show it. A correctness oracle cannot and should not catch
+those. The right response was to test the heap directly as a data structure,
+and to correct two comments that implied redundant lines were load-bearing.
+
+**So can you do buses now?**
+Not yet, and the docs say so. This removes the quadratic-storage objection,
+which was the hard one. The archive still has no intermediate stop times, a
+licensed replacement feed would add 2.68 million stop_times whose performance
+I have not measured, and the per-mode cap problem is untouched. Buses are now
+blocked on measured work rather than on a design that could not work.

@@ -140,6 +140,18 @@ both hold, and RAPTOR needs closure for its transfer counts to mean anything.
 We close exactly within each cluster, record `hops` per entry, and warn on
 anything over 2.5 km instead of silently dropping it.
 
+### The closure is computed in whole seconds, not in metres
+Closing over metres and converting the total to seconds once is the better
+physical estimate and the wrong thing to ship. Each direct edge's walking time
+is rounded **up** to a whole second, so a multi-hop closure entry priced from
+metres comes out up to a second per hop faster than any chain of the edges it
+is made of. The feed would then contain its own counterexample: `A -> C` at
+1118 s next to `A -> B -> C` at 1119 s.
+
+That stayed invisible while only the closure was ever read. It became a
+138-in-1000 query disagreement the moment the engine gained a second way to
+relax footpaths (below), which is the whole argument for having two.
+
 ## Note for Phase 3 (the Go loader)
 
 `route_id` is **not** a RAPTOR route. Trips on `W-FAST` have different halt
@@ -211,6 +223,44 @@ That is not tidiness, it is what makes the oracle mean anything: if the two
 searches disagreed about transfer times they would disagree on nearly every
 query, and the cross-check would be testing the discrepancy rather than the
 algorithms.
+
+## Two footpath strategies, one answer
+
+`raptor.FootpathStrategy` selects how a round's walking phase is computed:
+
+- **`ClosureFootpaths`** (default) scans the transitively closed set once per
+  improved stop. RAPTOR as published.
+- **`DijkstraFootpaths`** runs a multi-source Dijkstra over the *direct* edges,
+  seeded with the stops improved this round.
+
+They compute the same thing. The closure precomputes every stop-to-stop
+walking distance into the feed; the Dijkstra derives them on demand. The
+oracle package holds both to the standard RAPTOR and TD-Dijkstra are held to:
+identical journeys on 1000 seeded queries, not merely similar ones.
+
+**Why bother, when the closure is faster here?** Because the closure is
+quadratic in component size. A component of n stops needs n(n-1) entries. At
+191 rail stations that is 362 entries and the scan wins. At bus scale it was
+measured at 78,499,808 entries in a single 8,834-stop component
+(docs/DATA_SOURCES.md §13.5), which is what put buses out of scope. The
+Dijkstra needs only the directly routed edges, whose count grows with how
+densely stops are packed rather than with n squared.
+
+**The one thing the Dijkstra has to be careful about.** Its provenance records
+the stop where *walking began*, not the intermediate stop the path ran
+through. Recording the intermediate would be truthful about the path and wrong
+about the journey: it would split one walk into a chain of legs where the
+closure reports one, and the two strategies would differ in output shape
+without differing in any answer. Carrying the origin through keeps them
+byte-comparable, so any difference the oracle sees is a real one.
+
+**Ties are reported, not smoothed over.** RAPTOR's objective is (arrival time,
+number of trips). When two trains reach a stop in the same minute the
+algorithm has no basis to prefer either, and which one it names depends on the
+order stops were marked -- exactly what the two strategies change. One query in
+1000 names a different, equally good train. The test classifies that as a tie
+and counts it separately rather than hiding it behind a tolerance, because a
+tolerance wide enough to swallow it would also swallow a real regression.
 
 ## The round invariant
 

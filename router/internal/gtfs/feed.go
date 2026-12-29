@@ -111,8 +111,25 @@ type Feed struct {
 
 	// ---- footpaths, grouped by origin stop ----
 	// For stop p: Footpaths[FootpathsStart[p]:FootpathsStart[p+1]].
+	//
+	// This is the TRANSITIVELY CLOSED set: if you can walk a->b and b->c,
+	// there is also an a->c entry. RAPTOR's own footpath pass needs that
+	// (see raptor.relaxFootpaths), and it costs n(n-1) entries per connected
+	// component.
 	Footpaths      []Footpath
 	FootpathsStart []int32
+
+	// DirectFootpaths is the same data WITHOUT the closure: only the edges
+	// that were actually routed over the street network, marked lokal_hops=1
+	// by the pipeline. Walking a->c still works, by walking a->b->c.
+	//
+	// WHY BOTH: the closure is quadratic in the size of a component, which is
+	// fine for 191 rail stations (362 entries) and fatal for a bus feed
+	// (9,673 stops measured at 78,499,808 entries -- docs/DATA_SOURCES.md
+	// 10.3). The Dijkstra footpath strategy relaxes these instead and needs
+	// no closure at all. Same layout, same accessor shape.
+	DirectFootpaths      []Footpath
+	DirectFootpathsStart []int32
 
 	// FeedVersion is the source timetable's own version stamp.
 	FeedVersion string
@@ -148,9 +165,17 @@ func (f *Feed) RoutesAt(p StopIdx) (routes []RouteIdx, positions []int32) {
 	return f.StopRoutes[lo:hi], f.StopRoutePos[lo:hi]
 }
 
-// FootpathsFrom returns the walking connections leaving stop p.
+// FootpathsFrom returns the walking connections leaving stop p, from the
+// transitively closed set.
 func (f *Feed) FootpathsFrom(p StopIdx) []Footpath {
 	return f.Footpaths[f.FootpathsStart[p]:f.FootpathsStart[p+1]]
+}
+
+// DirectFootpathsFrom returns only the street-routed walking connections
+// leaving stop p -- no closure entries. Chaining these reaches everything
+// FootpathsFrom does, at the same total walking time.
+func (f *Feed) DirectFootpathsFrom(p StopIdx) []Footpath {
+	return f.DirectFootpaths[f.DirectFootpathsStart[p]:f.DirectFootpathsStart[p+1]]
 }
 
 // Arrival is the time trip t reaches the stop at position pos of its route.
