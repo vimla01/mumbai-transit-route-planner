@@ -177,6 +177,9 @@ A React + TypeScript + Leaflet front end in [web/](web/):
 - the journey drawn through its intermediate stations so it follows the
   railway; walking legs dashed, change points ringed
 - intermediate stops listed per leg, times past midnight marked `+1`
+- a station search usable entirely from the keyboard: an ARIA combobox with
+  arrow keys, Home/End, Enter to choose, Escape to dismiss, and the match
+  count announced to a screen reader
 - a **longest transfer walk** control (1 km / 2 km / 3 km / no limit) wired to
   the engine's `max_transfer_walk`, defaulting to the same 2 km the engine
   uses so the UI and `curl` answer alike. When every route needs a longer walk
@@ -191,11 +194,17 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 71 unit tests over the frontend's pure logic — GTFS clock
-formatting, the WCAG rule that picks badge text colour, the API client's query
-building and error handling, and the service worker's caching policy. No DOM,
-no browser, no component rendering: these cover the parts where being wrong is
-silent. The contrast tests reimplement the WCAG formula rather than importing
+`make test-web` runs 116 tests over the frontend. Most are pure logic — GTFS
+clock formatting, the WCAG rule that picks badge text colour, the API client's
+query building and error handling, the service worker's caching policy, and
+the station combobox's keyboard rules — and cover the parts where being wrong
+is silent.
+
+One file is the exception to that rule and loads jsdom: the station field's
+ARIA wiring. Attributes like `aria-activedescendant` and `aria-expanded` *are*
+the feature, nobody using a mouse ever sees them, and no amount of testing the
+reducer tells you whether the component calls it. The pragma is per-file, so
+everything else still runs with no DOM at all. The contrast tests reimplement the WCAG formula rather than importing
 the one under test, for the same reason the engine checks RAPTOR against
 TD-Dijkstra — a test that calls the same function agrees with a wrong
 implementation. All 33 mutations tried against them were caught, and writing

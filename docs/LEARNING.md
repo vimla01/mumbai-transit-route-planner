@@ -3144,3 +3144,147 @@ which was the hard one. The archive still has no intermediate stop times, a
 licensed replacement feed would add 2.68 million stop_times whose performance
 I have not measured, and the per-mode cap problem is untouched. Buses are now
 blocked on measured work rather than on a design that could not work.
+
+---
+
+# Making the station search usable without a mouse
+
+## Concepts
+
+### A text box with a dropdown is a combobox, and that word has a spec
+
+The station field looks like an input with a list under it. To assistive
+technology it was an input with *nothing* under it: a screen reader announced
+a plain text box, never said a list had appeared, never said how many stations
+were in it, and never said which one anything was on. A keyboard user could
+Tab through the suggestions only because each one happened to be a `<button>`,
+which meant Tab walked through eight stations instead of leaving the field.
+
+The WAI-ARIA Authoring Practices combobox pattern specifies what the markup
+has to say:
+
+| attribute | on | says |
+|---|---|---|
+| `role="combobox"` | the input | this is a text box with a popup |
+| `aria-expanded` | the input | whether the popup is showing |
+| `aria-controls` | the input | which element the popup is |
+| `aria-autocomplete="list"` | the input | suggestions appear as you type |
+| `aria-activedescendant` | the input | which option the arrow keys are on |
+| `role="listbox"` | the list | this is a set of choices |
+| `role="option"` + `aria-selected` | each item | this is one choice, highlighted or not |
+
+Two consequences worth knowing:
+
+**Options are not buttons.** A listbox option is a `<li role="option">`. Making
+it focusable puts every suggestion in the tab order; the pattern instead keeps
+focus on the input and uses `aria-activedescendant` to point at the highlighted
+option. The highlight is therefore not a focus ring — it has to be painted.
+
+**`aria-controls` must resolve even when collapsed.** So the `<ul>` stays in
+the DOM and is `hidden`, rather than being conditionally rendered away. `hidden`
+also takes it out of the accessibility tree, so a screen reader cannot find a
+stale list of stations inside it.
+
+### The keyboard rules went in a pure module
+
+The navigation rules are fiddly and completely invisible to anyone testing
+with a mouse — the same argument that put the GTFS clock and the contrast rule
+under test. So they live in `lib/combobox.ts` as a pure function:
+
+```ts
+onKey(key, state, count) -> { state, select, preventDefault }
+```
+
+`preventDefault` is returned rather than decided in the component because it
+is part of the behaviour, not a detail of it. An un-prevented ArrowDown
+scrolls the page out from under the list. An un-prevented Enter submits the
+form instead of choosing the station under the cursor.
+
+And the converse matters just as much: **Enter must only be swallowed when it
+has something to commit.** Swallow it unconditionally and a keyboard user
+types a station name, presses Enter, and nothing happens at all. Tab is never
+swallowed, because Tab has to keep moving focus.
+
+### Writing the test first caught my own off-by-one
+
+The first run failed on one case: ArrowUp when the list is open with nothing
+highlighted. The implementation ran it through the wrapping helper —
+`wrap(-1 - 1, 5)` is **3**, not 4 — so stepping back from "nothing" skipped the
+last option. The fix is to treat "open with nothing active" as the same case
+as "closed": go to the end explicitly.
+
+That is the whole argument for extracting the reducer. The bug is one index
+wrong on one key in one state, it has no visual symptom, and nobody would find
+it by clicking.
+
+### Why one test file loads jsdom, and the rest still do not
+
+The frontend suite deliberately avoided DOM tests: the component layer is thin
+and the silent failures live in the formatters. This component is the
+exception that proves the rule. The ARIA attributes *are* the deliverable, and
+a component that computed the right answer from the reducer and then ignored
+it would pass every pure test.
+
+So `SearchPanel.test.tsx` carries `// @vitest-environment jsdom` as a
+per-file pragma. The pure-logic tests still run with no DOM at all, and the
+dependency cost is four dev packages that never reach the bundle.
+
+The mutation round found two things that only the DOM tests could pin, and
+both needed a *particular* kind of assertion:
+
+**`preventDefault` is unobservable through its consequences.** jsdom does not
+scroll and does not do implicit form submission, so "Enter also submitted the
+form" changes nothing it can see. The test has to assert on the event:
+construct it with `createEvent.keyDown`, fire it, and check
+`defaultPrevented`. Both "never prevent" and "always prevent" are caught that
+way; the latter matters because it would trap Tab inside the field.
+
+**`reconcile` looked like dead code until the right test existed.** Typing
+already resets the highlight on every keystroke, so removing `reconcile`
+changed nothing in any test that typed. It earns its keep on the other path:
+the `stops` list changing under an open list. Pinning that needed a rerender
+with a *different* stops array — and pinning that it is keyed on the match
+count rather than the feed size needed one where the feed length stays at four
+and only the matches shrink. Without that case, `reconcile(combo, stops.length)`
+passes everything.
+
+## Likely interview questions
+
+**What makes an autocomplete accessible?**
+It is a combobox, and the ARIA pattern says what the markup must expose:
+`role="combobox"` with `aria-expanded`, `aria-controls` and
+`aria-activedescendant` on the input, `role="listbox"` on the popup, and
+`role="option"` with `aria-selected` on each item. Focus stays on the input
+throughout — the options are not focusable, because that would put eight
+stations in the tab order.
+
+**Why aren't the suggestions buttons?**
+A button is a thing you activate; an option is a thing you choose from a set.
+Beyond the semantics, making each one focusable means Tab walks through the
+whole list instead of leaving the field. `aria-activedescendant` is how the
+pattern points at the current option without moving focus.
+
+**Why is the list in the DOM when it is closed?**
+`aria-controls` has to resolve to a real element. The `<ul>` is always
+rendered and `hidden`, which both keeps the reference valid and removes it
+from the accessibility tree so a screen reader cannot read a stale list.
+
+**Where does the keyboard logic live, and why?**
+In a pure module, `onKey(key, state, count)`, returning the next state plus
+whether to select and whether to `preventDefault`. It is invisible logic with
+no visual symptom when wrong — the same reason the GTFS clock and the contrast
+rule are pure and tested. Writing the tests caught a real off-by-one: ArrowUp
+from "nothing highlighted" skipped the last option, because wrapping -2 into a
+list of 5 gives 3.
+
+**You said no DOM tests. Why is there one now?**
+Because here the DOM wiring is the feature. A component that read the reducer
+correctly and then dropped the result would pass every pure test. It is one
+file with a per-file jsdom pragma, so the rest of the suite is unchanged.
+
+**How do you test something like preventDefault?**
+Not through its consequences — jsdom neither scrolls nor implicitly submits
+forms, so ignoring `preventDefault` looks identical. You assert on the event
+itself: build it with `createEvent.keyDown`, dispatch it, and check
+`defaultPrevented`. That catches both forgetting to call it and calling it
+unconditionally, which would trap Tab in the field.
