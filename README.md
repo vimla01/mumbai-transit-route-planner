@@ -189,8 +189,9 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 39 unit tests over the frontend's pure logic — GTFS clock
-formatting, and the WCAG rule that picks badge text colour. No DOM, no browser,
+`make test-web` runs 56 unit tests over the frontend's pure logic — GTFS clock
+formatting, the WCAG rule that picks badge text colour, and the API client's
+query building and error handling. No DOM, no browser,
 no component rendering: these cover the parts where being wrong is silent. The
 contrast tests reimplement the WCAG formula rather than importing the one under
 test, for the same reason the engine checks RAPTOR against TD-Dijkstra — a test
