@@ -2656,3 +2656,246 @@ vitest 5 needs vite ≥ 6 and this project pins vite 5.4.11. Upgrading the build
 toolchain to add tests is the tail wagging the dog, so I pinned vitest 2.1.9,
 which lists vite ^5.0.0 as its peer. It is a dev dependency, shares the vite
 config, and adds nothing to the bundle — still 40 modules.
+
+---
+
+# Making it installable: the PWA
+
+## Concepts
+
+### What "installable" actually means
+
+A Progressive Web App is not a wrapper, a build target, or a framework. It is
+three files a browser looks for, and a promise you make about offline:
+
+1. a **web app manifest** linked from `<head>`, giving a name, a start URL, a
+   display mode and icons,
+2. a **service worker** registered from the page, which can answer requests,
+3. HTTPS (localhost counts, which is why `make web` can test it).
+
+Satisfy those and Chrome offers "Add to home screen"; Safari has always
+offered it, and reads the `apple-mobile-web-app-*` metas instead of the
+manifest for the status-bar style. The installed app is the same bundle — no
+second codebase, no store review, no 40 MB download. It is also, for a resume
+project, the honest answer to "is there a mobile app?": there is, and it is
+this one.
+
+What you give up versus React Native is real and worth being able to say:
+no push notifications on iOS before 16.4, no background location, no
+App Store listing, and iOS evicts the cache after a few weeks of disuse.
+For a route planner that needs the network to be useful anyway, none of
+those are load-bearing.
+
+### A service worker is a proxy you wrote, running in the browser
+
+Once installed and activated, the worker sits between the page and the
+network. Every `fetch` the page makes — documents, scripts, images, XHR —
+fires a `fetch` event in the worker first. Calling `event.respondWith(p)`
+makes the promise `p` the answer. Returning **without** calling it hands the
+request back to the browser, which handles it exactly as if no worker existed.
+
+That second option is the one people forget, and it is the one this project
+leans on hardest. See the OSM tiles below.
+
+The lifecycle has a shape that explains most PWA bugs:
+
+```
+install  -> (waiting) -> activate -> fetch...
+```
+
+A new worker installs while the old one is still controlling open pages, and
+then **waits** — it will not take over until every page using the old one is
+gone. `skipWaiting()` cuts the wait short; `clients.claim()` makes the newly
+active worker take control of pages that loaded without one. Both are
+deliberate choices, not boilerplate: skipping the wait means a page can have
+its controller swapped mid-session, which is fine for a cache policy and would
+not be fine if the worker and the page shared a protocol version.
+
+### Caching is a product decision, so the worker is handwritten
+
+The standard advice is to generate the worker with Workbox. I wrote
+[`web/public/sw.js`](../web/public/sw.js) by hand — 154 lines — because every
+interesting line in it is a judgement about what a stale answer would mean,
+and I would rather defend those in an interview than defend a config file.
+
+The rule that shapes the whole file:
+
+> **A journey plan is advice about one specific moment.**
+
+A cached plan is not a slightly old plan; it is a confident wrong answer, and
+the user cannot tell. A 09:14 departure served at 11:00 looks exactly like a
+working app. That is the same failure mode the pipeline refuses when it will
+not invent a timetable — fabricated data that *looks* right is worse than a
+loud failure. So `/route` responses are never cached, at any age, for any
+reason, and the handler for them is one line: `return fetch(req)`.
+
+Everything else falls out of asking "what does stale mean here?":
+
+| request | policy | what stale would mean |
+| --- | --- | --- |
+| `/route` | never cached | a wrong answer that looks right |
+| navigation | network-first | a user pinned to an old build |
+| `/api/stops` | network-first, cache fallback | a missing new station — visible, recoverable |
+| hashed JS/CSS | cache-first | impossible; the hash changes with the bytes |
+| OSM tiles | not intercepted | not mine to decide (see below) |
+
+### Network-first versus cache-first is an update story
+
+For navigations the worker tries the network first and falls back to the
+cached shell. Cache-first would be faster and is what most tutorials show, and
+it is wrong here: with cache-first the worker keeps answering navigations from
+the copy it already has, so **a deployed fix never reaches anyone** until the
+cache is evicted. Network-first costs one round trip on a good connection and
+guarantees the user is on the current build.
+
+This is also the mutation the test suite nearly missed — see below.
+
+### Caching map tiles would violate the tile policy
+
+The obvious "offline maps" feature is to cache `tile.openstreetmap.org`
+responses. The [OSM Tile Usage
+Policy](https://operations.osmfoundation.org/policies/tiles/) prohibits it by
+name: bulk downloading is banned, and so are apps that offer to download an
+area for offline use. The tiles are served by donated infrastructure.
+
+So the worker checks the origin first and returns without `respondWith` for
+anything cross-origin. The browser's ordinary HTTP cache still applies, which
+is what the policy expects — the difference is that nothing is being
+*collected*. This is a one-line guard that encodes a licence term, which is
+why it has a test of its own.
+
+### The maskable icon safe zone
+
+Android launchers crop icons to whatever shape the device theme wants: circle,
+squircle, rounded square, teardrop. An icon declared `"purpose": "maskable"`
+is promising that its content survives the worst of those crops, which the
+spec defines as the middle 80% — a circle inscribed in the square, roughly.
+
+Draw the same artwork at full bleed and the launcher eats the ends of it. So
+[`web/tools/make_icons.py`](../web/tools/make_icons.py) draws the mark at 68%
+scale for the maskable variant, measured at a **20.5%** clear margin top and
+bottom, against **7.0%** on the plain icon. The icons are generated rather
+than drawn in an editor for the same reason the benchmarks are generated: the
+margin is then a number in source control that someone can argue with.
+
+### `dvh`, and why `100vh` is broken on phones
+
+`100vh` on mobile Safari and Chrome means the viewport height *with the
+browser chrome retracted* — so a `height: 100vh` layout is taller than the
+visible area while the address bar is showing, and the bottom of it sits under
+the bar. `100dvh` ("dynamic viewport height") tracks the actual current
+height. The layout uses `height: 100%` first and `height: 100dvh` second, so
+browsers that do not know `dvh` keep the old rule.
+
+`env(safe-area-inset-*)` is the matching fix for notches and home indicators,
+and it only reports non-zero if the viewport meta says `viewport-fit=cover`.
+Padding is written `max(20px, env(safe-area-inset-left))` so the desktop
+spacing is unchanged where the inset is 0.
+
+Two more mobile details that are not cosmetic: inputs are `font-size: 16px`
+because iOS Safari zooms the page when you focus a smaller one, and tap
+targets are `min-height: 44px`, which is Apple's published minimum.
+
+### Testing a file that is not a module
+
+`public/sw.js` is not imported by the bundle — it is copied verbatim and run
+by the browser in a worker scope with globals the test environment does not
+have. Importing it in a test would fail at the first `self.addEventListener`.
+
+The test loads the real file and injects fakes:
+
+```ts
+const SW = readFileSync("public/sw.js", "utf8");
+new Function("self", "caches", "fetch", SW)(fakeSelf, fakeCaches, fakeFetch);
+```
+
+`new Function` compiles in the global scope with exactly the parameters named,
+so `self`, `caches` and `fetch` inside the worker resolve to the fakes. The
+listeners the worker registers land in `fakeSelf`, and the test fires them
+with a synthetic event whose `respondWith` captures the promise.
+
+The point is that it tests the **shipped file**, not a copy of its logic. A
+reimplementation in a test is a second implementation that can drift.
+
+### The mutant that nearly got away
+
+Seven mutations were run against `sw.js`. Six were caught immediately. This
+one survived:
+
+```js
+// original (network-first)
+fetch(req).then((res) => { ... })
+// mutant (cache-first)
+caches.match(SHELL).then((r) => r ?? fetch(req)).then((res) => { ... })
+```
+
+The existing navigation test started from an **empty** cache. With no shell
+cached, `caches.match` resolves `undefined`, the mutant falls through to the
+network, and the test passes — against the exact bug it was supposed to cover.
+
+Catching it needs a case with *both* a populated cache and a working network,
+asserting the network response wins. That is the general lesson: a test only
+distinguishes two policies if the state it runs in is one where the two
+policies disagree. An empty cache makes cache-first and network-first
+identical, so no assertion about the result can tell them apart.
+
+## Likely interview questions
+
+**Why a PWA and not React Native?**
+The routing engine, the API and the whole front end already exist and work on
+a phone browser. A PWA reuses all of it; React Native would be a second
+codebase against the same API, for an app whose core feature needs the network
+anyway. The trade I accepted is no iOS push before 16.4, no background
+location, no store listing, and iOS evicting the cache after a few weeks idle
+— none of which this app depends on.
+
+**What does your service worker cache, and what doesn't it?**
+The shell and the station list. Never journey plans. A plan is advice about
+one moment, so a cached one is a confident wrong answer the user cannot
+detect; that is the same reason the pipeline refuses to invent a timetable.
+Hashed assets are cache-first because the hash makes staleness impossible.
+
+**Why don't you cache map tiles for offline maps?**
+The OSM Tile Usage Policy bans bulk and offline tile caching explicitly,
+including "download this area" features. The worker returns without calling
+`respondWith` for cross-origin requests, which leaves tiles to the browser's
+normal HTTP cache — the behaviour the policy expects.
+
+**Network-first or cache-first for the app shell, and why?**
+Network-first. Cache-first means a deployed update is never picked up until
+the cache happens to be cleared — users sit on an old build indefinitely.
+Network-first costs one round trip and falls back to the cached shell when the
+network is gone, which is the case offline support is actually for.
+
+**How does a user get an update?**
+A new worker installs and waits. The page detects the waiting worker and shows
+an "Update" link rather than reloading underneath you — a silent reload would
+throw away a plan someone is reading on a platform. Clicking it posts
+`skip-waiting`, and the page reloads once on `controllerchange`, with a guard
+because that event can fire more than once.
+
+**How do you test a service worker without a browser?**
+Read the real `public/sw.js` and run it through `new Function("self",
+"caches", "fetch", src)` with fakes for those three globals. The registered
+listeners are then callable directly with synthetic events. It tests the file
+that ships rather than a copy of its logic.
+
+**Did the tests actually catch anything?**
+The mutation run did. Six of seven mutants died, but turning navigation
+cache-first survived, because the test ran against an empty cache — where
+cache-first and network-first behave identically. The fix was a case with a
+populated cache *and* a live network. It is a good illustration that coverage
+is not the same as discrimination.
+
+**What is a maskable icon?**
+An icon that promises its content survives the launcher cropping it to an
+arbitrary shape; the guaranteed-visible area is the middle 80%. The generator
+draws the maskable variant at 68% scale, which measures 20.5% clear top and
+bottom versus 7.0% on the plain icon.
+
+**Why `100dvh` instead of `100vh`?**
+`100vh` on mobile means the height with the browser chrome retracted, so the
+bottom of a `100vh` layout hides under the address bar. `100dvh` tracks the
+real current height. `height: 100%` stays as the fallback for browsers without
+`dvh`, and `env(safe-area-inset-*)` handles notches — which only reports
+anything if the viewport meta sets `viewport-fit=cover`.

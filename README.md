@@ -29,6 +29,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | — | Docker image + GitHub Actions CI | **done** |
 | 8 | Mumbai Metro (lines 1, 3, 7+2A) | **done** — 68 metro stops in the feed, routable end to end |
 | — | Walk-graph coverage repair | **done** — 191 of 191 stations have street within 400 m |
+| — | Installable PWA (manifest, service worker, offline shell) | **done** |
 | 9 | BEST buses (stretch) | **investigated, not built** — the source has no intermediate stop times, and a feed that does would blow the footpath closure up 217,000× |
 
 ## What Phase 1 produces
@@ -189,16 +190,69 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 56 unit tests over the frontend's pure logic — GTFS clock
-formatting, the WCAG rule that picks badge text colour, and the API client's
-query building and error handling. No DOM, no browser,
-no component rendering: these cover the parts where being wrong is silent. The
-contrast tests reimplement the WCAG formula rather than importing the one under
-test, for the same reason the engine checks RAPTOR against TD-Dijkstra — a test
-that calls the same function agrees with a wrong implementation. All 17
-mutations tried against them were caught, and writing them turned up a real
-bug: `Number("")` is `0` rather than `NaN`, so an empty time string slipped
-past the guard in `clock()` and rendered as `00:undefined`.
+`make test-web` runs 71 unit tests over the frontend's pure logic — GTFS clock
+formatting, the WCAG rule that picks badge text colour, the API client's query
+building and error handling, and the service worker's caching policy. No DOM,
+no browser, no component rendering: these cover the parts where being wrong is
+silent. The contrast tests reimplement the WCAG formula rather than importing
+the one under test, for the same reason the engine checks RAPTOR against
+TD-Dijkstra — a test that calls the same function agrees with a wrong
+implementation. All 33 mutations tried against them were caught, and writing
+them turned up a real bug: `Number("")` is `0` rather than `NaN`, so an empty
+time string slipped past the guard in `clock()` and rendered as
+`00:undefined`.
+
+## Installing it as an app
+
+The front end is a Progressive Web App: Chrome on Android and Safari on iOS
+will offer to add it to the home screen, where it opens full-screen with no
+browser chrome. There is no app store, no second codebase, and no second API —
+the installed app is the same bundle the browser loads.
+
+Three pieces make that work, all in [web/public/](web/public/):
+
+- **[manifest.webmanifest](web/public/manifest.webmanifest)** — the name, the
+  theme colour, `display: standalone`, and the icons. One icon is marked
+  `maskable`, which means the launcher may crop it to whatever shape the
+  device prefers (circle, squircle, teardrop). A maskable icon must keep its
+  mark inside the middle ~80%, so
+  [tools/make_icons.py](web/tools/make_icons.py) draws it at 68% scale,
+  which measures out to a 20.5% clear margin above and below the mark,
+  against 7.0% on the plain icon. `make web-icons` regenerates all five
+  PNGs; they are generated rather than hand-drawn so those margins are a
+  number in the source, not something someone eyeballed in an editor.
+- **[sw.js](web/public/sw.js)** — the service worker, written by hand.
+- **[src/lib/pwa.ts](web/src/lib/pwa.ts)** — registration, the offline
+  indicator, and the update prompt.
+
+### What the service worker will and will not cache
+
+What a service worker caches is a product decision, not a build setting, which
+is why this one is 154 hand-written lines rather than a Workbox config:
+
+| request | policy | why |
+| --- | --- | --- |
+| `/route` plans | **never cached** | A journey plan is advice about one moment. Serving yesterday's plan would look like the app working and be wrong invisibly — the same failure the pipeline refuses when it declines to invent a timetable. |
+| navigations | network-first, cached shell as fallback | Network-first is what makes a deployed update reachable; cache-first would pin users to an old build until the cache happened to be cleared. |
+| `/api/stops` | network-first, cache fallback, then an empty list | The station list changes with a rebuild, not with the clock, so a stale one is honest. |
+| hashed JS/CSS | cache-first | Vite content-hashes these filenames, so a cached one can never be stale. |
+| OSM map tiles | **not intercepted at all** | The [OSM Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/) prohibits bulk and offline tile caching by name. The worker returns without calling `respondWith`, so the browser's own HTTP cache handles tiles exactly as it would without a worker. |
+| anything non-GET | not intercepted | Cache storage only holds GET. |
+
+Offline, the app opens, says so, and shows the stations it already knows;
+it does not pretend it can still plan a journey.
+
+When a new worker is waiting, the app shows an **Update** link rather than
+reloading underneath you mid-journey — a silent reload would throw away a plan
+someone was reading on a platform. Clicking it posts `skip-waiting` to the
+waiting worker and reloads once `controllerchange` fires, with a guard so the
+reload happens exactly once.
+
+`sw.test.ts` loads the **real** `public/sw.js` through `new Function` with fake
+`caches`, `fetch` and `self`, so the tests exercise the file that actually
+ships rather than a copy of its logic. All 7 mutations tried against it were
+caught — including the one that matters most, turning navigation cache-first,
+which only fails a test that has *both* a populated cache and a live network.
 
 ## What the load test produces
 
@@ -327,6 +381,7 @@ make load       # load test the API at 200 req/s (fails on a threshold breach)
 make load-ramp  # climb the offered rate until something gives
 make profile    # capture pprof profiles while under load
 make metro-report # match metro stations to OSM; prints what needs review
+make web-icons  # regenerate the PWA icons into web/public/
 make ci         # everything CI runs, locally, with no data needed
 make docker-run # build the image and serve with data/gtfs mounted read-only
 ```
