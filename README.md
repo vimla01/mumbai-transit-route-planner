@@ -28,6 +28,7 @@ it with RAPTOR and time-dependent Dijkstra written by hand in Go.
 | — | Load testing (k6) | **done** |
 | — | Docker image + GitHub Actions CI | **done** |
 | 8 | Mumbai Metro (lines 1, 3, 7+2A) | **done** — 68 metro stops in the feed, routable end to end |
+| — | Walk-graph coverage repair | **done** — 191 of 191 stations have street within 400 m |
 
 ## What Phase 1 produces
 
@@ -90,7 +91,7 @@ Door-to-door routing from any coordinate, not just station to station:
 |---|---|
 | spatial index | uniform grid, exact k-nearest-within-radius by ring expansion |
 | walk graph | OSM pedestrian network around every station, as flat CSR arrays |
-| A\* | haversine heuristic; cross-checked against plain Dijkstra on the same graph |
+| A\* | chord heuristic over precomputed Cartesian coordinates; cross-checked against plain Dijkstra on the same graph |
 | multi-source RAPTOR | every nearby station fed in as a round-0 label with its own walking offset |
 
 ```
@@ -106,6 +107,13 @@ The nearest station is often the wrong one — an address between Parel and
 Lower Parel is metres from both, but they are on different lines. So every
 station within reach is handed to RAPTOR with its real walking time and the
 search picks.
+
+The walking network is 71,855 nodes and 190,548 directed edges, and reaches
+**all 191 stations**. That last part was not free: the download is batched by
+area, and a batch whose polygon came back silently truncated left two stations
+with no street within 1.5 km — so each batch is now checked against the
+stations it was fetched for, and any it missed is re-fetched on its own. See
+[docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) §12.
 
 ## What Phase 5 produces
 
@@ -134,9 +142,10 @@ machine specs and 1,000 seeded queries:
 
 | | RAPTOR | TD-Dijkstra |
 |---|---|---|
-| median | 267 us | 413 us |
-| p95 | 703 us | 1346 us |
-| allocs/op | 6 | 0 |
+| median | 146 us | 195 us |
+| p95 | 228 us | 483 us |
+| allocs/op | 9 | 0 |
+| agreement | 100.0% (1000 of 1000) | |
 
 Correctness match rate is printed beside the timings, because comparing two
 algorithms means nothing unless they compute the same thing.
@@ -149,8 +158,9 @@ addition. Fewer nodes explored is not the same as faster.
 That is now fixed rather than merely explained. Profiling under load
 (`make profile`) showed the same heuristic burning 27% of all server CPU, so
 it was replaced by a chord distance over precomputed Cartesian coordinates —
-no trigonometry in the search at all. A\* now wins at **every** percentile
-(p95 ratio 0.79x → 1.03x) while settling exactly as many nodes. See
+no trigonometry in the search at all. A\* now wins at **every** percentile —
+the p95 ratio went 0.79x → 1.03x on the graph it was measured on, and is 1.59x
+on today's larger one — while settling exactly as many nodes. See
 [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
 
 ## What Phase 7 produces
@@ -192,9 +202,10 @@ slows down and never builds the queue you are trying to observe.
 | 1200 | 0 | 48.9 ms | 144.6 ms | 0 |
 | 1500 | 630 | 515.6 ms | 855.4 ms | 0 |
 
-Capacity is about **1,200 req/s** for this mix, the shared `Planner` and its
-`sync.Pool` scratch held up under concurrency, and the server **queues rather
-than failing** — not one 5xx below 2000 req/s.
+That table is the **baseline**: capacity is about **1,200 req/s** for this mix
+before the three optimisation rounds below, and about **2,300** after. The
+shared `Planner` and its `sync.Pool` scratch held up under concurrency, and
+the server **queues rather than failing** — not one 5xx below 2000 req/s.
 
 `make profile` then captures `net/http/pprof` profiles while the API is driven
 at the knee, which answered where the ceiling comes from — and corrected a
@@ -333,7 +344,8 @@ Reading guide:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module layout and the design
   decisions, with the reasoning
 - [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md) — what the API does under
-  concurrent load, how it was measured, and the one result I can't yet explain
+  concurrent load, how it was measured, which of those numbers are
+  reproducible on a shared desktop and which are not
 - [docs/LEARNING.md](docs/LEARNING.md) — the concepts, and the interview
   questions this phase should prepare you to answer
 
@@ -350,7 +362,7 @@ and will not be — it is derived from a proprietary source, so it is mounted at
 run time and an image started without it exits non-zero with a clear error
 rather than serving something made up. Inside the container, `make door`'s
 query returns the same answer with the same work counters as it does on the
-host: 2 + 3 candidate stations, 7 A\* searches, 4,757 walk nodes settled, 596
+host: 2 + 4 candidate stations, 8 A\* searches, 4,589 walk nodes settled, 604
 routes scanned.
 
 ## Continuous integration
@@ -360,7 +372,7 @@ tests, race detector), the Python pipeline, the frontend type-check and
 build, and the Docker image.
 
 The interesting part is what CI *cannot* do. `data/` is gitignored for
-licensing reasons, so a runner starts with no feed — and **fifteen tests skip,
+licensing reasons, so a runner starts with no feed — and **sixteen tests skip,
 including the RAPTOR vs TD-Dijkstra oracle**, while `go test ./...` still
 prints `ok` for every package. A badge like that is worse than none.
 

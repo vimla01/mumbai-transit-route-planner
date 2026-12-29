@@ -175,7 +175,7 @@ Standard library only. No chi yet (Phase 5), no third-party anything.
 
 ## Flat arrays, not a graph of structs
 
-123 stops and 53,095 stop times fit in a few hundred kilobytes as parallel
+191 stops and 71,110 stop times fit in a few hundred kilobytes as parallel
 `int32` slices. Stored that way, RAPTOR's inner loop walks memory
 sequentially; a pointer-rich object graph of the same data would be several
 times larger and scattered across the heap. So the layout is the one from the
@@ -310,7 +310,7 @@ mechanism exists to stop.
 ## Why a grid rather than a k-d tree
 
 Either would work. The grid wins twice here. The points are violently
-non-uniform — 123 stations strung along lines, or ~100,000 walk nodes dense in
+non-uniform — 191 stations strung along lines, or ~72,000 walk nodes dense in
 the city and sparse beyond — and a grid degrades by having empty cells, where a
 k-d tree's balancing buys little. And the query that matters is "k nearest
 within a radius", which a grid answers by expanding rings of cells: a ring at
