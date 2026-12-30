@@ -624,6 +624,17 @@ CI deliberately runs **no benchmarks**. A shared runner's timings would be
 noise, and `docs/BENCHMARKS.md` only ever comes from `make bench` on a known
 machine.
 
+"On a known machine" used to mean "trust me". It no longer does: the report
+records the load average at the start and end of the run, so a reader can see
+what the numbers were measured against instead of taking my word for it.
+
+It also repeats the closure-vs-Dijkstra comparison five times and prints the
+spread of the ratio, because that comparison is a few percent and a single pass
+cannot tell a few percent from the scheduler. On one busy run the p99 ratio read
+2.42x; across repetitions the same code gives 0.77x to 1.09x. The report draws
+its conclusion from the measured spread rather than asserting one, and will tell
+you to re-run on a quieter machine rather than quote a number it cannot support.
+
 ## Data and licensing
 
 Generated and downloaded data are **not committed**; `make fetch` rebuilds

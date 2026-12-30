@@ -18,6 +18,8 @@ data and queries described here; nothing is quoted from a paper.
 | GTFS routes | 12 |
 | RAPTOR routes | 387 |
 | Footpaths | 362 |
+| Measured | 2026-12-31 02:07 IST |
+| Load average (1 / 5 / 15 min) | 0.51 / 0.95 / 0.75 |
 
 ## RAPTOR vs time-dependent Dijkstra
 
@@ -25,12 +27,12 @@ data and queries described here; nothing is quoted from a paper.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 146.2 us | 195.2 us | 1.34x |
-| p95 | 227.6 us | 482.9 us | 2.12x |
-| p99 | 278.4 us | 564.2 us | 2.03x |
-| mean | 137.8 us | 228.0 us | 1.65x |
-| min | 3.5 us | 38.4 us | |
-| max | 354.3 us | 824.6 us | |
+| median | 126.8 us | 176.1 us | 1.39x |
+| p95 | 196.6 us | 439.3 us | 2.23x |
+| p99 | 230.1 us | 499.7 us | 2.17x |
+| mean | 120.9 us | 203.2 us | 1.68x |
+| min | 3.2 us | 37.6 us | |
+| max | 381.6 us | 541.0 us | |
 
 Work done per query:
 
@@ -42,16 +44,50 @@ Work done per query:
 
 **Correctness match rate: 100.0%** (1000 of 1000 queries agree on earliest arrival).
 
+
+## Footpath strategy: precomputed closure vs on-demand Dijkstra
+
+Same 1000 queries as above, same feed, run with each strategy. The Phase 3
+oracle checks the two produce identical journeys, so these timings
+compare two implementations of one answer.
+
+| | closure | Dijkstra | ratio |
+|---|---|---|---|
+| median | 125.0 us | 132.8 us | 1.06x |
+| p99 | 222.9 us | 239.9 us | 1.08x |
+
+Each cell is the median across 5 repetitions. The spread across those
+repetitions is the part worth reading:
+
+| ratio | lowest | median | highest |
+|---|---|---|---|
+| median latency | 1.04x | 1.06x | 1.06x |
+| p99 latency | 1.00x | 1.06x | 1.09x |
+
+The median ratio stays inside a 0.02x band across repetitions, so the
+few percent it reports is a real cost and not drift.
+
+The p99 ratio is also stable here (a 0.09x band), which is unusual at
+this sample size -- treat it as a quiet machine rather than a result.
+
+| | closure | Dijkstra |
+|---|---|---|
+| footpath entries the feed must hold | 362 | 152 |
+| footpath edges relaxed per query | 255 | 150 |
+
+The closure stores 2.4x the edges to save the heap. That trade is good at this size and gets worse quadratically:
+a component of n stops needs n(n-1) entries.
+
 ### Memory per query
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 129351 | 818 | 9 |
-| RAPTOR (fresh searcher per query) | 253309 | 59215 | 56 |
-| TD-Dijkstra (pooled searcher) | 216055 | 6 | 0 |
+| RAPTOR (pooled searcher) | 114479 | 817 | 9 |
+| RAPTOR (fresh searcher per query) | 216765 | 60747 | 58 |
+| TD-Dijkstra (pooled searcher) | 192464 | 6 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
-a `sync.Pool`: reusing one turns 56 allocations per query into 9.
+a `sync.Pool`: reusing one turns 58 allocations per query into 9.
 
 TD-Dijkstra's zero allocations are worth a note of their own. It first
 measured 3,361 allocations per query, all of them `container/heap`
@@ -66,9 +102,9 @@ algorithms rather than two libraries' calling conventions.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 455.8 us | 1403.0 us | 3.08x |
-| p95 | 1964.4 us | 3118.0 us | 1.59x |
-| mean | 745.1 us | 1526.6 us | 2.05x |
+| median | 365.0 us | 1267.6 us | 3.47x |
+| p95 | 1670.0 us | 2770.3 us | 1.66x |
+| mean | 620.9 us | 1356.3 us | 2.18x |
 | nodes settled | 5668 | 16636 | 2.94x |
 
 **Distances identical on 72 of 72 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
@@ -84,10 +120,10 @@ agreement is the evidence for that, not an assumption.
 
 | | |
 |---|---|
-| median | 992.1 us |
-| p95 | 4527.9 us |
-| p99 | 5069.6 us |
-| max | 5090.2 us |
+| median | 869.5 us |
+| p95 | 3615.7 us |
+| p99 | 4103.7 us |
+| max | 4194.4 us |
 | walk nodes settled per plan | 3283 |
 | RAPTOR routes scanned per plan | 740 |
 
@@ -99,3 +135,9 @@ starting from an address rather than a platform.
 ---
 
 Re-run with `make bench`. Numbers move with the machine; the ratios between algorithms are the point.
+
+Load average was 0.51 / 0.95 / 0.75 when the run started and 0.55 / 0.95 / 0.75 when it finished.
+The whole run takes a few seconds, which is short against a 1-minute
+decaying average, so these two being close is the expected result -- it
+says nothing else grabbed the machine midway. A large jump would mean the
+tail percentiles above are measuring that something, not the router.
