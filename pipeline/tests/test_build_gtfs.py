@@ -426,3 +426,96 @@ class RealDataGoldenTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FeedValidityWindowTest(unittest.TestCase):
+    """The declared window, and how honest the build is about it.
+
+    feed_start_date is a FACT: the source archive's own version stamp.
+    feed_end_date is an ASSUMPTION: the stamp plus FEED_VALIDITY_DAYS, because
+    GTFS wants an end date and nothing in mumbaidb.zip supplies one. The
+    engine's expiry warning reads that assumption, so the build has to be
+    loud about how old the source actually is -- otherwise a feed built from
+    an eight-month-old archive reports a comfortable "valid for another year"
+    and nobody is any the wiser.
+    """
+
+    def build_with_version(self, version):
+        """Build the smallest possible feed stamped with `version`."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        out = root / "gtfs"
+        coords = {"ALPHA": (19.00, 72.80), "BETA": (19.05, 72.80)}
+        zip_path = root / "mumbaidb.zip"
+        fixtures.build_zip(
+            zip_path,
+            {
+                "W": {
+                    "stations": ["ALPHA", "BETA"],
+                    "trains": [{"origin_idx": 0, "destination_idx": 1, "pattern": "S"}],
+                    "numbers": {1: "90001"},
+                    "records": {"ALPHA": [(1, 0, 1)], "BETA": [(1, 10, 1)]},
+                }
+            },
+            version=version,
+            coordinates=coords,
+        )
+        osm_path = root / "osm.json"
+        osm_path.write_text(
+            json.dumps(fixtures.osm_payload([(n.title(), *c) for n, c in coords.items()])),
+            encoding="utf-8",
+        )
+        footpaths = root / "footpaths.csv"
+        footpaths.write_text(
+            "from_stop_id,to_stop_id,walk_metres,walk_seconds,hops,straight_line_metres\n",
+            encoding="utf-8",
+        )
+        report = build(out, zip_path=zip_path, osm_path=osm_path,
+                       lines=["W"], footpaths_path=footpaths)
+        rows = read_rows(out / "feed_info.txt")
+        return report, rows[0]
+
+    def test_start_date_comes_from_the_source_stamp(self):
+        _, info = self.build_with_version("20260417")
+        self.assertEqual(info["feed_start_date"], "20260417")
+
+    def test_end_date_is_the_stamp_plus_the_declared_policy(self):
+        # Pinned against the constant rather than a hardcoded date, so the
+        # test says "the policy is applied" instead of restating the policy.
+        import datetime as dt
+
+        _, info = self.build_with_version("20260417")
+        start = dt.date(2026, 4, 17)
+        want = start + dt.timedelta(days=build_gtfs.FEED_VALIDITY_DAYS)
+        self.assertEqual(info["feed_end_date"], want.strftime("%Y%m%d"))
+
+    def test_an_old_source_is_reported_and_warned_about(self):
+        import datetime as dt
+
+        old = dt.date.today() - dt.timedelta(days=build_gtfs.SOURCE_AGE_WARN_DAYS + 40)
+        report, _ = self.build_with_version(old.strftime("%Y%m%d"))
+
+        self.assertIn("source_timetable_is_old", {w.kind for w in report.warnings})
+        age = report.counts["write"]["source_age_days"]
+        self.assertEqual(age, build_gtfs.SOURCE_AGE_WARN_DAYS + 40)
+        # It must stay a warning: an old source is a prompt to re-fetch, not a
+        # reason to refuse to build. The data is still the best we have.
+        self.assertTrue(report.ok, report.render())
+
+    def test_a_fresh_source_is_not_warned_about(self):
+        # Crying wolf on every build would teach everyone to ignore the one
+        # that matters.
+        import datetime as dt
+
+        fresh = dt.date.today() - dt.timedelta(days=3)
+        report, _ = self.build_with_version(fresh.strftime("%Y%m%d"))
+        self.assertNotIn("source_timetable_is_old", {w.kind for w in report.warnings})
+        self.assertEqual(report.counts["write"]["source_age_days"], 3)
+
+    def test_the_age_is_always_reported_even_when_fresh(self):
+        import datetime as dt
+
+        fresh = dt.date.today() - dt.timedelta(days=1)
+        report, _ = self.build_with_version(fresh.strftime("%Y%m%d"))
+        self.assertIn("source_age_days", report.counts["write"])

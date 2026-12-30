@@ -95,6 +95,27 @@ METRO_ROUTE_CODE = {"MM1WD": "M1", "MM3WD": "M3", "MMAD": "M7-2A"}
 _CLASS_CODE = {"slow": "S", "fast": "F", "semi-fast": "SF", "long-distance": "LD"}
 
 #: Default minimum transfer time where transfer_times.csv has no entry.
+#: How long after its SOURCE date the feed declares itself valid for.
+#:
+#: THIS NUMBER IS A POLICY, NOT A FACT. Nothing in mumbaidb.zip says how long
+#: its timetable is good for -- the archive carries a version stamp and
+#: nothing else. GTFS wants a feed_end_date, so one has to be chosen, and a
+#: year is the interval Indian Railways has historically revised suburban
+#: timetables on. It is a stated assumption, written down here rather than
+#: buried as `+ 365` at the call site, because the engine's expiry warning
+#: reads this date and would otherwise be confidently enforcing a guess.
+#:
+#: What IS a fact is the source's own date, which becomes feed_start_date.
+#: That is why the build also reports how old the source is: the honest signal
+#: about a feed's age is when its data was published, not when we decided it
+#: should go stale.
+FEED_VALIDITY_DAYS = 365
+
+#: Warn when the source timetable is older than this at build time. Six months
+#: is half the assumed validity: past it, a feed built today spends most of
+#: its declared life describing a timetable nobody has checked.
+SOURCE_AGE_WARN_DAYS = 180
+
 DEFAULT_TRANSFER_MINUTES = 4
 
 #: How far an OSM coordinate may sit from the source's own reference
@@ -548,7 +569,20 @@ def build(
             "write", "unparseable_source_version",
             f"version.txt={version!r}; feed_start_date set to today instead",
         )
-    end = start + dt.timedelta(days=365)
+    end = start + dt.timedelta(days=FEED_VALIDITY_DAYS)
+
+    # How old the SOURCE is, which is the number nobody can argue with. The
+    # feed's declared window is derived from an assumption (FEED_VALIDITY_DAYS);
+    # this is derived from the archive's own stamp.
+    source_age = (dt.date.today() - start).days
+    report.count("write", "source_age_days", source_age)
+    if source_age > SOURCE_AGE_WARN_DAYS:
+        report.warn(
+            "write", "source_timetable_is_old",
+            f"the source timetable is dated {start.isoformat()}, {source_age} days "
+            f"ago; the feed will still declare itself valid until "
+            f"{end.isoformat()}. Run `make refetch` to check for a newer one",
+        )
     # One calendar row per distinct running-day set present in the feed, so no
     # trip is forced into a service that does not match its note.
     day_sets = {t.attrs.weekday_days for t in all_trips}

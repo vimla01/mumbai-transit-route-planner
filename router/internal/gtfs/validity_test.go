@@ -221,3 +221,46 @@ func indexOf(h, n string) int {
 	}
 	return -1
 }
+
+// TestAgeIsMeasuredFromThePublicationDate pins the number that is actually a
+// fact. DaysRemainingAt counts down to a date the pipeline invented by adding
+// a year to the source stamp; this counts up from the stamp itself.
+func TestAgeIsMeasuredFromThePublicationDate(t *testing.T) {
+	v := window("20260417", "20270417")
+	for _, tc := range []struct {
+		when string
+		want int
+	}{
+		{"2026-04-17 09:00", 0},
+		{"2026-04-18 09:00", 1},
+		{"2026-12-29 09:00", 256},
+		{"2027-04-17 09:00", 365},
+		{"2027-06-01 09:00", 410}, // keeps counting past the declared end
+	} {
+		if got := v.AgeDaysAt(at(tc.when)); got != tc.want {
+			t.Errorf("at %s: age %d, want %d", tc.when, got, tc.want)
+		}
+	}
+
+	var none Validity
+	if none.AgeDaysAt(time.Now()) != 0 {
+		t.Error("age should be 0 with no start date")
+	}
+}
+
+// TestAgeAndRemainingAreDifferentNumbers is the point of having both. A feed
+// can be comfortably "current" and built from very old data at the same time,
+// and only one of these two says so.
+func TestAgeAndRemainingAreDifferentNumbers(t *testing.T) {
+	v := window("20260417", "20270417")
+	now := at("2026-12-29 09:00")
+	age, left := v.AgeDaysAt(now), v.DaysRemainingAt(now)
+
+	if v.StatusAt(now) != FeedCurrent {
+		t.Fatal("fixture should be current")
+	}
+	if age <= left {
+		t.Fatalf("fixture is uninteresting: age %d, remaining %d; "+
+			"this test wants a feed that is older than it has left", age, left)
+	}
+}

@@ -743,6 +743,38 @@ Dahisar (East): 13 + 17 = 30 stations, and Dahisar (East) sits at position 14.
 Adding all three takes the feed from 123 stops / 3,141 trips / 53,095
 stop_times to roughly **192 stops / 4,103 trips / 72,749 stop_times**.
 
+### 10.1b The validity window is one assumption, clearly labelled
+
+`feed_info.txt` needs a `feed_start_date` and a `feed_end_date`. Only one of
+them can be sourced:
+
+| field | where it comes from | status |
+|---|---|---|
+| `feed_start_date` | `version.txt` inside mumbaidb.zip | **fact** |
+| `feed_end_date` | that date plus `FEED_VALIDITY_DAYS` (365) | **assumption** |
+
+Nothing in the archive says how long its timetable is good for. A year is the
+interval Indian Railways has historically revised suburban timetables on, so
+it is a reasonable choice — but it is a choice, and the engine's expiry
+warning reads it as though it were data.
+
+Rather than quietly drop the end date (which would make the expiry check
+impossible) or quietly keep the guess (which would make the check
+theatre), the pipeline does three things:
+
+1. names the interval as a constant with the reasoning attached, instead of a
+   bare `+ 365` at the call site;
+2. reports `source_age_days` on every build, derived from the stamp alone;
+3. warns past `SOURCE_AGE_WARN_DAYS` (180) that the source is old and
+   `make refetch` may find a newer one — a warning, never an error, because
+   old data is still the best data available and refusing to build helps
+   nobody.
+
+The engine mirrors this: `/health` reports `feed_days_remaining` (counted
+against the assumption) next to `feed_age_days` (counted from the fact). At
+the time of writing the real feed reports `current`, 109 days remaining, and
+256 days old — all three true, and the last one the most useful.
+
 ### 10.2 Deliberately out of scope
 
 - **Monorail** (`MONO1`, `MONO1WE`, 17 stations). The archive itself does not

@@ -3384,7 +3384,53 @@ valid day, the first invalid one, and 22:00 UTC on the changeover. The
 alternative is a test suite that starts failing on its own one morning in
 April 2027, which is the worst possible way to find out.
 
+### The warning was only as good as the date it enforced
+
+Having built all of that, the obvious question is where `feed_end_date`
+comes from. The answer was uncomfortable:
+
+```python
+start = date_from(version.txt)      # a fact: the archive's own stamp
+end   = start + timedelta(days=365) # a number I made up
+```
+
+Nothing in `mumbaidb.zip` says how long its timetable is valid. GTFS requires
+an end date, so one had to be chosen, and a year is roughly how often Indian
+Railways revises suburban timetables. But the expiry machinery was now
+enforcing a guess with the same confidence it would enforce a published date
+— which is precisely the failure mode it was built to prevent, one level up.
+
+There were three options. Drop the end date: honest, and makes the expiry
+check impossible. Keep the guess silently: the check becomes theatre. Or
+label it, which is what the pipeline does now — the interval is a named
+constant carrying its own reasoning, and **the build and `/health` both report
+how old the source actually is**, which is the number that needs no assumption:
+
+```
+feed_status: current     feed_days_remaining: 109    <- against an assumption
+feed_published: 2026-04-17   feed_age_days: 256      <- against the stamp
+```
+
+All three are true at once. A feed can be comfortably current and built from
+eight-month-old data, and only the last number says so. The build warns past
+180 days — a warning, never an error, because old data is still the best data
+available and refusing to build helps nobody.
+
+The general lesson is about derived values. The moment a computed number is
+written into a field that looks like data, its provenance is gone: a reader
+cannot tell `feed_end_date` from a publisher's commitment. Either keep the
+assumption out, or keep the fact beside it.
+
 ## Likely interview questions
+
+**Where does your feed_end_date come from?**
+`feed_start_date` is the source archive's version stamp, which is a fact.
+`feed_end_date` is that plus a year, which is an assumption — nothing in the
+source says how long the timetable is valid. It is a named constant with the
+reasoning attached rather than a bare `+ 365`, and both the build and
+`/health` report the source's real age next to it, because that number needs
+no assumption. Otherwise the expiry warning would be enforcing a guess with
+the confidence of a fact, which is the thing it exists to prevent.
 
 **How does your router know its data is current?**
 It reads the validity window from `feed_info.txt` and compares it against

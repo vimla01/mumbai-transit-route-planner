@@ -47,6 +47,8 @@ type healthBody struct {
 	FeedStatus    string `json:"feed_status"`
 	FeedEndDate   string `json:"feed_end_date"`
 	DaysRemaining *int   `json:"feed_days_remaining"`
+	FeedPublished string `json:"feed_published"`
+	FeedAgeDays   *int   `json:"feed_age_days"`
 }
 
 func ist(t *testing.T, s string) time.Time {
@@ -142,5 +144,41 @@ func TestFeedExpiryIsJudgedInMumbaiTime(t *testing.T) {
 
 	if body.FeedStatus != "expired" {
 		t.Fatalf("feed_status = %q, want expired: it is 2027-04-18 in Mumbai", body.FeedStatus)
+	}
+}
+
+// TestHealthReportsHowOldTheDataIs is the companion to the expiry fields, and
+// the more honest of the two. feed_days_remaining counts down to a date the
+// pipeline chose by adding a year to the source stamp; feed_age_days counts
+// up from the stamp, which is the only date the source actually supplies.
+func TestHealthReportsHowOldTheDataIs(t *testing.T) {
+	h := healthServer(t, "20260417", "20270417", "Asia/Kolkata", ist(t, "2026-12-29 09:00"))
+	rec := get(t, h, "/health")
+	var body healthBody
+	decode(t, rec, &body)
+
+	if body.FeedPublished != "2026-04-17" {
+		t.Errorf("feed_published = %q", body.FeedPublished)
+	}
+	if body.FeedAgeDays == nil || *body.FeedAgeDays != 256 {
+		t.Errorf("feed_age_days = %v, want 256", body.FeedAgeDays)
+	}
+	// The pair is the point: comfortably current, and two-thirds of a year old.
+	if body.FeedStatus != "current" {
+		t.Errorf("feed_status = %q, want current", body.FeedStatus)
+	}
+	if body.DaysRemaining == nil || *body.FeedAgeDays <= *body.DaysRemaining {
+		t.Errorf("fixture is uninteresting: age %v vs remaining %v",
+			body.FeedAgeDays, body.DaysRemaining)
+	}
+}
+
+func TestHealthOmitsAgeWhenTheFeedHasNoDates(t *testing.T) {
+	h := healthServer(t, "", "", "", time.Now())
+	rec := get(t, h, "/health")
+	var body healthBody
+	decode(t, rec, &body)
+	if body.FeedPublished != "" || body.FeedAgeDays != nil {
+		t.Errorf("age reported for a feed with no dates: %+v", body)
 	}
 }

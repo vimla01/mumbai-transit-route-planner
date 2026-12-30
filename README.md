@@ -305,6 +305,36 @@ answers and says how old its data is. Serve, and say so loudly, everywhere.
 dates are both optional in GTFS, so most third-party feeds have no window.
 Marking them degraded would teach whoever reads the health check to ignore it.
 
+### The expiry date is an assumption, and says so
+
+Building the warning exposed a weaker link behind it. `feed_start_date` is a
+fact — the source archive's own version stamp. `feed_end_date` is **the stamp
+plus a year**, because GTFS requires an end date and nothing in
+`mumbaidb.zip` supplies one. So an expiry warning enforces a number the
+pipeline invented.
+
+Two changes make that honest rather than hidden:
+
+- the interval is a named, documented policy (`FEED_VALIDITY_DAYS`) instead of
+  a bare `+ 365` at the call site, and
+- both the build and `/health` report **how old the source actually is**,
+  which is the number nobody can argue with.
+
+```
+$ make gtfs
+WARNING [write] source_timetable_is_old: the source timetable is dated
+2026-04-17, 256 days ago; the feed will still declare itself valid until
+2027-04-17. Run `make refetch` to check for a newer one
+
+$ curl -s localhost:8080/health
+  "feed_status": "current",      "feed_days_remaining": 109,
+  "feed_published": "2026-04-17", "feed_age_days": 256
+```
+
+Those two lines are the whole point. A feed can be comfortably *current* and
+built from eight-month-old data at the same time, and only one of the numbers
+says so.
+
 ## Removing the closure requirement
 
 RAPTOR's footpath pass does not chain: a stop reached by walking is not then

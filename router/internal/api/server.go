@@ -139,6 +139,17 @@ type healthResponse struct {
 	FeedEndDate string `json:"feed_end_date,omitempty"`
 	// FeedDaysRemaining counts today in, and goes negative once expired.
 	FeedDaysRemaining *int `json:"feed_days_remaining,omitempty"`
+	// FeedPublished is feed_start_date: when the source timetable is dated.
+	FeedPublished string `json:"feed_published,omitempty"`
+	// FeedAgeDays is how old that data is.
+	//
+	// Reported next to FeedDaysRemaining because the two are not the same
+	// kind of number. The start date is the source archive's own stamp; the
+	// end date is the pipeline assuming a year of validity because GTFS
+	// requires one. A feed can be "current, 109 days remaining" and built
+	// from an eight-month-old timetable at the same time, and only this
+	// field says so.
+	FeedAgeDays *int `json:"feed_age_days,omitempty"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -162,6 +173,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		d := validity.DaysRemainingAt(s.now())
 		daysRemaining = &d
 	}
+	var published string
+	var ageDays *int
+	if !validity.Start.IsZero() {
+		published = validity.Start.Format("2006-01-02")
+		a := validity.AgeDaysAt(s.now())
+		ageDays = &a
+	}
 	writeJSON(w, s.log, http.StatusOK, healthResponse{
 		Status:      status,
 		FeedVersion: feed.FeedVersion,
@@ -177,6 +195,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		FeedStatus:        feedStatus.String(),
 		FeedEndDate:       endDate,
 		FeedDaysRemaining: daysRemaining,
+		FeedPublished:     published,
+		FeedAgeDays:       ageDays,
 	})
 }
 

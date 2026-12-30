@@ -136,6 +136,24 @@ func (v Validity) today(now time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 }
 
+// AgeDaysAt is how long ago the feed's data was published: today minus
+// feed_start_date, in whole days.
+//
+// WHY THIS IS REPORTED ALONGSIDE DaysRemainingAt
+// The two numbers come from very different places. The start date is the
+// source archive's own stamp -- a fact. The end date is the pipeline adding a
+// year to it because GTFS wants an end date and nothing in the source supplies
+// one (pipeline/build_gtfs.py, FEED_VALIDITY_DAYS). So "109 days remaining" is
+// a statement about an assumption, and "published 256 days ago" is a statement
+// about the data. Reporting only the first would be reassuring and nearly
+// content-free.
+func (v Validity) AgeDaysAt(now time.Time) int {
+	if v.Start.IsZero() {
+		return 0
+	}
+	return int(v.today(now).Sub(v.Start).Hours() / 24)
+}
+
 // Describe is a one-line summary for a log line or an operator.
 func (v Validity) Describe(now time.Time) string {
 	if !v.Declared() {
