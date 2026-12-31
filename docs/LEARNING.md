@@ -3716,3 +3716,108 @@ dropping each `{" "}` separator, removing `aria-expanded` and `aria-controls`,
 un-hiding the lists, inverting both pluralisations, swapping the Pareto labels,
 constant-folding `onSelect(i)` to `onSelect(0)`, and five against the
 stylesheet including deleting the `!important`.
+
+---
+
+# The log that recorded where people went
+
+## Concepts
+
+**A routing API's query string is location data.**
+`GET /route?from=19.01234,72.84567&to=18.94012,72.83567&depart=09:00` is a
+person's position to about a metre, their destination, and when. The engine
+needs all of it to answer. The *log* needs none of it after the answer is
+sent, and a sequence of those lines with timestamps is a movement history.
+This was not a hypothetical: the request logger passed `r.URL.RawQuery`
+straight to `slog`.
+
+**The worse leak was on the error path, at the default level.**
+`writeError` logs its message at `WARN`. The server's default level *is*
+`WARN` — `-v` only lifts it to `INFO` — so this needed no flag at all:
+
+```
+level=WARN msg="request rejected" code=outside_coverage
+  detail="origin 72.84567,19.01234 is more than 500 m from any walkable street"
+```
+
+The messages are written by this package but *embed what the caller sent*. So
+the path that recorded a precise location by default was the one taken by
+someone who had just mistyped their own coordinates. The useful habit here is
+to ask of every log line not "is this sensitive?" but "what is the worst input
+that can reach it, and at what level?"
+
+**Redact the log, not the response.**
+The reply to the caller keeps full precision. They sent the value; echoing it
+back is how a swapped latitude and longitude gets noticed. Only the logged
+copy is coarsened. Those are two different audiences with two different
+threat models, and conflating them breaks a feature to protect data its owner
+already has.
+
+**Two decimal places is a judgement, and it is written down.**
+`coarsePlaces = 2` is about 1.1 km of latitude. Enough to answer "are queries
+from the north of the city failing?", not enough to name a building. Full
+deletion would have been safer and would have made that question
+unanswerable. The constant carries its reasoning so the trade can be argued
+with rather than rediscovered.
+
+**Allowlist, not denylist — this is the part that generalises.**
+Unrecognised parameters are logged by name only, as `(redacted)`. A denylist
+protects the fields someone thought of on the day they wrote it and leaks
+every field added afterwards, because leaking is the default and remembering
+to add the field is the exception. An allowlist fails the other way: a new
+parameter is uninformative in the logs until somebody decides it is safe,
+which is a bug report rather than a breach.
+
+**My own test found the hole in my own fix.**
+The first version reasoned: if the value does not parse as `lat,lon`, it must
+be a stop id, so log it. But `19.01234,72.84567x` is one stray keystroke from
+a precise position and parses as neither. The end-to-end test caught it:
+
+```
+query="depart=09:00&from=19.01234,72.80567x&to=NORTH"
+```
+
+The `detail` was correctly coarsened; the `query` was not. The fix is two
+layered rules rather than one — rewrite any coordinate pair found *inside* the
+value, then refuse the whole value if a number with three or more decimal
+places survives that. A lone `19.01234` is half a position and is dropped too.
+
+**Unit tests would not have found it.**
+They pinned the rules I had thought of. The end-to-end test runs real requests
+through the real handler chain and reads what the real `slog` handler wrote,
+so it also covers the rules I had not thought of — and the wiring, which a
+redaction function nobody calls would pass every unit test without.
+
+## Likely interview questions
+
+**Why not just turn request logging off?**
+Because then you cannot debug anything. The 404s, the 422s and the latency
+tail all live in those lines. The question is not whether to log but at what
+resolution, and the answer differs per field: a stop id is a public place and
+stays, a coordinate is coarsened, an unvetted parameter is dropped.
+
+**Is two decimal places actually enough protection?**
+On its own, no, and the README says so rather than implying otherwise. About
+1.1 km in Mumbai is a neighbourhood, and a coarse origin paired with a coarse
+destination and a timestamp is still a weak trip record. It is a large
+reduction in harm for a small loss of debuggability, not anonymisation. If
+this held real user traffic the next steps are a retention limit and dropping
+the location fields entirely outside a debug build.
+
+**How do you know the redaction is actually wired in?**
+Because the tests read the real log. Seven mutations were tried and all seven
+caught — reverting the request logger to the raw query, dropping the
+coarsening in `writeError`, logging unknown parameters by value, treating a
+near-miss coordinate as a stop id, raising `coarsePlaces` to 5, removing the
+key sort, and removing the length clamp.
+
+**Why sort the query keys?**
+Map iteration order in Go is deliberately randomised, so the same request
+would log its parameters in a different order each time. That makes log lines
+undiffable and breaks any grep or aggregation built on them. It costs one
+`sort.Strings` on a handful of keys.
+
+**Why clamp the value length?**
+`from` and `to` are free-form text from the caller. An unbounded value is a
+way to flood the log or bury a line in noise, and a log that nobody can read
+protects nothing.

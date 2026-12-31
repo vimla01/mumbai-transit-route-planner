@@ -69,7 +69,9 @@ func withLogging(log *slog.Logger) func(http.Handler) http.Handler {
 				"request_id", requestIDFrom(r.Context()),
 				"method", r.Method,
 				"path", r.URL.Path,
-				"query", r.URL.RawQuery,
+				// Redacted, not raw: see redact.go. A door-to-door query
+				// carries the caller's position to the metre.
+				"query", redactQuery(r.URL.RawQuery),
 				"status", rec.status,
 				"bytes", rec.bytes,
 				"duration_ms", float64(time.Since(start).Microseconds())/1000.0,

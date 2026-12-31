@@ -46,8 +46,17 @@ func writeJSON(w http.ResponseWriter, log *slog.Logger, status int, body any) {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, log *slog.Logger, status int, code errorCode, msg, field string) {
+	// This logs at WARN, which is the DEFAULT level -- no -v required. The
+	// rejection messages embed what the caller sent, so an invalid coordinate
+	// reached the log at full precision on the very path a user fumbling
+	// their own location takes. The client still gets `msg` untouched below;
+	// only the logged copy is coarsened. See redact.go.
 	log.Warn("request rejected",
-		"status", status, "code", string(code), "field", field, "detail", msg)
+		"status", status,
+		"code", string(code),
+		"field", field,
+		"query", redactQuery(r.URL.RawQuery),
+		"detail", coarsenCoords(msg))
 	writeJSON(w, log, status, apiError{Error: errorDetail{
 		Code:      code,
 		Message:   msg,
