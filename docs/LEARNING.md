@@ -3592,3 +3592,127 @@ two biggest noise sources; raise the repetition count and report a confidence
 interval; and have CI fail if the committed report's feed version or
 deterministic counters disagree with a fresh run, which is what would have
 caught the report going stale in the first place.
+
+---
+
+# A button that read out the whole itinerary
+
+## Concepts
+
+**The accessible name is computed, and nobody shows it to you.**
+Every control has an *accessible name* — the string a screen reader announces
+when it takes focus. For a `<button>` with no `aria-label`, that name is built
+by walking its descendants and joining their text. The journey card rendered
+its expanded leg list inside the button, so the name became:
+
+```
+"09:00 → 09:4848 min Fastest1 change5 min walking WesternAndheri 09:00 →
+ Dadar 09:25 fast · train 12345 3 stops on the way Bandra · Mahim · Matunga
+ Road CentralDadar 09:30 → Csmt 09:48 slow 2 stops on the way Byculla ·
+ Sandhurst Road"
+```
+
+232 characters, read out in full, on every focus. The page *looked* perfect —
+that string is never drawn anywhere, which is exactly why it survived.
+
+**`<button>` takes phrasing content, and `<details>` is interactive content.**
+Two separate rules were broken. `<ol>` is flow content, not phrasing, so it may
+not appear in a button at all. `<details>`/`<summary>` is *interactive* content,
+and nesting one interactive control inside another is a WCAG 4.1.2 (Name, Role,
+Value) failure in its own right — the inner control is focusable but has no
+reachable role, and assistive technology flattens it into the outer control's
+name.
+
+**The third bug was behavioural, not just semantic.**
+Clicking "3 stops on the way" bubbled to the button, so every disclosure toggle
+also fired `onSelect`. That one a sighted mouse user could hit, and it had been
+there the whole time.
+
+All three have one cause and one fix: the list is now a *sibling* of the button
+inside the `<li>`, and the `<li>` became the card so the border still wraps
+both. Name: 232 → 49 characters.
+
+**Whitespace in JSX is not whitespace in the DOM.**
+JSX strips whitespace that spans a newline, so
+
+```jsx
+<span className="times">…</span>
+<span className="dur">{duration(j.seconds)}</span>
+```
+
+puts those two spans *adjacent* in the DOM. On screen flexbox separates them
+and it reads fine; in the accessible name they concatenate — `"09:4848 min"`,
+`"Fastest1 change5 min walking"`. The fix is an explicit `{" "}`, which flex
+layout ignores (whitespace-only text nodes are not flex items) and the name
+algorithm does not.
+
+**`hidden` loses to any author `display` rule.**
+The leg lists stay mounted so `aria-controls` can name a real element, and are
+hidden with the `hidden` attribute. But `hidden` hides via a *user-agent* rule
+of `display: none`, and `.legs` sets `display: flex` — author styles outrank UA
+styles, so every "hidden" list would have rendered in full. The guard is one
+line:
+
+```css
+[hidden] { display: none !important; }
+```
+
+It is global rather than a fix at `.legs`, because the next component to add a
+`display` rule beside a `hidden` attribute will hit the same thing.
+
+**A test suite can be blind in a way that looks like coverage.**
+This is the part worth remembering. jsdom applies no stylesheets. So the
+component tests asserting `legList.hidden === true` pass in a DOM where
+`hidden` is honoured for free — while the shipped page would show everything.
+The tests were not wrong; they were *silent about the thing that could break*.
+So the stylesheet gets its own test file that reads `index.css` as bytes and
+asserts the guard exists, the same technique `sw.test.ts` uses on the real
+service worker. Neither file covers the claim alone.
+
+**Use the library's accessible-name computation, not your own.**
+The first version of these tests imported `computeAccessibleName` from
+`dom-accessibility-api`. It worked under `tsc --noEmit` and failed under
+`tsc -b`: the package is a *transitive* dependency of Testing Library with
+types its `exports` map does not expose. Rather than add a direct dependency,
+the assertions became `getByRole("button", { name: … })`, which runs the same
+algorithm through a public, typed API. A plain string must match the whole
+name; a regular expression matches part of it.
+
+## Likely interview questions
+
+**How would you find a bug like this?**
+Not by looking at the page, which is the point. Render the component and ask
+the accessibility tree what it says — `getByRole("button", { name })` fails
+loudly when the name is wrong. The structural version is cheaper still:
+assert that no button contains `details`, `summary`, `ol`, or another button.
+That is four lines and it holds the whole class of defect shut.
+
+**Why not just put `aria-label` on the button and move on?**
+It would fix the announcement and leave the invalid HTML and the bubbling
+click. It also risks WCAG 2.5.3 (Label in Name): a voice-control user who says
+"click 09:00" needs the visible text to appear in the accessible name, and a
+hand-written label drifts from the visible text the first time either changes.
+Fixing the structure fixes the name as a consequence, which is the better
+direction.
+
+**Why keep the hidden lists in the DOM at all?**
+So `aria-controls` can point at something. `aria-controls` naming an element
+that does not exist is worse than omitting it. It is the same decision the
+station combobox makes with its listbox, and it costs nothing here — a handful
+of journeys, each a few legs.
+
+**Your tests passed before the fix. What does that tell you?**
+There were no tests on this component at all; the suite had 125 tests and none
+of them touched it. Coverage of the *other* files was not evidence about this
+one. The more useful version of the question is the stylesheet: there I had
+tests that passed and would have kept passing while the feature was broken in
+the browser, because the test environment did not model the thing that breaks.
+Knowing what your test environment does *not* simulate is part of knowing what
+your tests mean.
+
+**How do you know the fix works rather than just the tests passing?**
+Seventeen mutations, all caught: moving the list back inside the button,
+dropping each `{" "}` separator, removing `aria-expanded` and `aria-controls`,
+un-hiding the lists, inverting both pluralisations, swapping the Pareto labels,
+constant-folding `onSelect(i)` to `onSelect(0)`, and five against the
+stylesheet including deleting the `!important`.

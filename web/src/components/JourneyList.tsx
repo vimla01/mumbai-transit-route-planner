@@ -24,30 +24,64 @@ function paretoLabel(journeys: Journey[], i: number): string | null {
   return null;
 }
 
+/** One journey: a button that selects it, and the legs it expands to show.
+ *
+ * WHY THE LEG LIST IS A SIBLING OF THE BUTTON AND NOT INSIDE IT
+ * It used to be inside. That was three bugs at once:
+ *
+ *   1. `<button>` takes phrasing content. An `<ol>` is flow content and the
+ *      `<details>` disclosures are INTERACTIVE content, which a button may
+ *      never contain. Invalid HTML, and a nested interactive control is a
+ *      WCAG 4.1.2 failure in its own right.
+ *   2. A control's accessible name is computed by walking its descendants and
+ *      joining their text. With the legs inside, the button announced itself
+ *      with the entire itinerary -- measured at 232 characters, every
+ *      intermediate station included. That is the control's NAME, not its
+ *      content: a screen reader reads all of it on focus, every time.
+ *   3. Clicking "3 stops on the way" bubbled to the button, so opening a
+ *      disclosure also fired onSelect.
+ *
+ * Moving it out fixes all three. The `<li>` becomes the card (see index.css)
+ * so the border still wraps both parts.
+ */
 export function JourneyList({ journeys, selected, onSelect }: Props) {
   return (
     <ul className="journeys">
       {journeys.map((j, i) => {
         const tag = paretoLabel(journeys, i);
+        const open = i === selected;
+        const legsId = `journey-legs-${i}`;
         return (
-          <li key={i}>
+          <li key={i} className={open ? "journey-card selected" : "journey-card"}>
             <button
-              className={i === selected ? "journey selected" : "journey"}
+              className="journey"
               onClick={() => onSelect(i)}
-              aria-current={i === selected}
+              aria-current={open}
+              // The button both selects the journey and reveals its legs, so
+              // it is a disclosure as well as a choice. aria-controls can name
+              // the list because the list is always in the DOM and merely
+              // hidden -- the same reason the combobox keeps its listbox
+              // mounted (see SearchPanel.tsx).
+              aria-expanded={open}
+              aria-controls={legsId}
             >
               <div className="journey-head">
                 <span className="times">
                   {clock(j.depart)} → {clock(j.arrive)}
                   {isNextDay(j.arrive) && <span className="nextday" title="Arrives after midnight">+1</span>}
-                </span>
+                </span>{" "}
                 <span className="dur">{duration(j.seconds)}</span>
               </div>
+              {/* The `{" "}` separators are not cosmetic: JSX drops whitespace
+                  that spans a newline, so without them these spans are
+                  adjacent in the DOM and the accessible name reads
+                  "Fastest1 change5 min walking". Flex layout ignores
+                  whitespace-only text nodes, so nothing moves on screen. */}
               <div className="journey-meta">
-                {tag && <span className="tag">{tag}</span>}
+                {tag && <span className="tag">{tag}</span>}{" "}
                 <span>
                   {j.transfers} {j.transfers === 1 ? "change" : "changes"}
-                </span>
+                </span>{" "}
                 {j.walk_seconds > 0 && <span>{duration(j.walk_seconds)} walking</span>}
               </div>
               <div className="ribbon">
@@ -76,8 +110,8 @@ export function JourneyList({ journeys, selected, onSelect }: Props) {
                   />
                 ))}
               </div>
-              {i === selected && <LegList legs={j.legs} />}
             </button>
+            <LegList id={legsId} legs={j.legs} hidden={!open} />
           </li>
         );
       })}
@@ -85,9 +119,9 @@ export function JourneyList({ journeys, selected, onSelect }: Props) {
   );
 }
 
-function LegList({ legs }: { legs: Leg[] }) {
+function LegList({ id, legs, hidden }: { id: string; legs: Leg[]; hidden: boolean }) {
   return (
-    <ol className="legs">
+    <ol className="legs" id={id} hidden={hidden}>
       {legs.map((leg, i) => (
         <li key={i} className={leg.kind}>
           {leg.kind === "walk" ? (

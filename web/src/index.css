@@ -116,6 +116,13 @@ input:focus-visible, select:focus-visible, button:focus-visible {
   outline-offset: 1px;
 }
 
+/* The `hidden` attribute hides an element by a UA rule of `display: none`, and
+   ANY author `display` rule outranks it. `.legs` sets `display: flex`, so
+   without this the hidden leg lists would render in full. The bug is silent --
+   the markup looks right and the attribute is there -- so the guard is global
+   rather than a fix at one selector. */
+[hidden] { display: none !important; }
+
 .station-row { display: flex; gap: 6px; }
 .pick {
   flex: 0 0 auto;
@@ -216,19 +223,36 @@ input:focus-visible, select:focus-visible, button:focus-visible {
 
 .journeys { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 
-.journey {
-  width: 100%; text-align: left;
+/* The CARD is the <li>, not the button. The expanded leg list cannot live
+   inside the button (JourneyList.tsx says why), so the border has to wrap a
+   parent that holds both. */
+.journey-card {
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
+  /* The button and the leg list are siblings now, so the card carries the
+     gap that used to come from the button's own flex column. A hidden list is
+     `display: none` and takes no gap with it, so a collapsed card closes up
+     exactly as it did when the list lived inside the button. */
+  display: flex; flex-direction: column; gap: 8px;
+}
+.journey-card:hover { border-color: var(--accent); }
+.journey-card.selected { border-color: var(--accent); box-shadow: var(--shadow); }
+
+/* The button is now just the card's header: no chrome of its own. It keeps the
+   global button:focus-visible outline, which is the only focus affordance it
+   has left now that it has no border. */
+.journey {
+  width: 100%; text-align: left;
+  padding: 0;
+  border: 0;
+  background: none;
   color: inherit;
   font: inherit;
   cursor: pointer;
   display: flex; flex-direction: column; gap: 8px;
 }
-.journey:hover { border-color: var(--accent); }
-.journey.selected { border-color: var(--accent); box-shadow: var(--shadow); }
 
 .journey-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .times { font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; }

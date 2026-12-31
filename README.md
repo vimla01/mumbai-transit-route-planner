@@ -181,6 +181,9 @@ A React + TypeScript + Leaflet front end in [web/](web/):
 - a station search usable entirely from the keyboard: an ARIA combobox with
   arrow keys, Home/End, Enter to choose, Escape to dismiss, and the match
   count announced to a screen reader
+- journey cards that announce a 49-character summary rather than their whole
+  itinerary, and that expand their legs through a sibling disclosure instead
+  of nesting interactive content inside a button
 - a **longest transfer walk** control (1 km / 2 km / 3 km / no limit) wired to
   the engine's `max_transfer_walk`, defaulting to the same 2 km the engine
   uses so the UI and `curl` answer alike. When every route needs a longer walk
@@ -195,17 +198,37 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 125 tests over the frontend. Most are pure logic — GTFS
+`make test-web` runs 144 tests over the frontend. Most are pure logic — GTFS
 clock formatting, the WCAG rule that picks badge text colour, the API client's
 query building and error handling, the service worker's caching policy, the station combobox's keyboard rules,
 and the rule that decides when to warn about a stale timetable — and cover
 the parts where being wrong is silent.
 
-One file is the exception to that rule and loads jsdom: the station field's
-ARIA wiring. Attributes like `aria-activedescendant` and `aria-expanded` *are*
-the feature, nobody using a mouse ever sees them, and no amount of testing the
-reducer tells you whether the component calls it. The pragma is per-file, so
-everything else still runs with no DOM at all. The contrast tests reimplement the WCAG formula rather than importing
+Two files are the exception to that rule and load jsdom: the station field's
+ARIA wiring, and the journey card's structure. Attributes like
+`aria-activedescendant` and `aria-expanded` *are* the feature, nobody using a
+mouse ever sees them, and no amount of testing the reducer tells you whether
+the component calls it. The pragma is per-file, so everything else still runs
+with no DOM at all.
+
+Writing the second of those found a bug that had been shipping in plain sight.
+The expanded leg list rendered *inside* the journey's `<button>`, which looked
+perfect and was three faults at once: a `<button>` may not contain `<ol>` or
+the interactive `<details>` disclosures, so the markup was invalid; a control's
+accessible name is built from its descendants, so the button announced itself
+with the entire itinerary — **232 characters**, every intermediate station
+included, read out on focus; and clicking "3 stops on the way" bubbled to the
+button, so opening a disclosure also re-selected the journey. Moving the list
+out to a sibling of the button fixed all three and took the name to 49
+characters.
+
+A third file tests the **stylesheet** itself, which is not as odd as it sounds.
+jsdom applies no CSS, so every assertion about a `hidden` leg list passes
+against a DOM that honours `hidden` for free — while the real page, which does
+apply CSS, would have rendered all of them at once. `hidden` works by a UA rule
+of `display: none`, and `.legs` sets `display: flex`, which outranks it. The
+guard is one line, `[hidden] { display: none !important; }`, and nothing in the
+component suite can tell you it is there. The contrast tests reimplement the WCAG formula rather than importing
 the one under test, for the same reason the engine checks RAPTOR against
 TD-Dijkstra — a test that calls the same function agrees with a wrong
 implementation. All 33 mutations tried against them were caught, and writing
