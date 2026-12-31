@@ -14,6 +14,21 @@
       content="Plan a journey across Mumbai's suburban rail and Metro network."
     />
 
+    <!-- Every map tile is a request to tile.openstreetmap.org, a third party,
+         and each one carries a Referer. Today this app keeps no state in its
+         URL, so that header says nothing about the journey -- but the moment
+         anyone adds shareable links (?from=19.01,72.84) it would hand the
+         user's origin and destination to OSM's servers on every tile.
+
+         `no-referrer` is NOT the answer: OSM's Tile Usage Policy requires web
+         clients to send a valid Referer and says a proxy must not strip or
+         blank it, so suppressing it entirely would get the app blocked.
+         strict-origin-when-cross-origin sends the origin alone -- enough to
+         identify the app as the policy asks, never the path or query. It is
+         also the modern browser default, so this pins the behaviour rather
+         than inheriting it. -->
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+
     <link rel="manifest" href="/manifest.webmanifest" />
 
     <!-- Two theme colours so the browser chrome follows the app's own dark

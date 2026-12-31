@@ -3821,3 +3821,48 @@ undiffable and breaks any grep or aggregation built on them. It costs one
 `from` and `to` are free-form text from the caller. An unbounded value is a
 way to flood the log or bury a line in noise, and a log that nobody can read
 protects nothing.
+
+## Postscript: stopping the leak from coming back
+
+Fixing the two call sites was the easy half. The hard half is that
+`"query", r.URL.RawQuery` is the obvious thing for the next person to type,
+it looks right, and it would pass every test in the package — because the
+tests that would catch it are the ones nobody has written yet for the new
+line. Defects that re-enter through a *plausible* edit need a guard, not a
+test of the current code.
+
+So a test parses the package's AST and fails if `RawQuery` appears anywhere
+outside a `redactQuery()` call. Two details earned their keep:
+
+**It reads the AST, not the text.** The first version matched source text and
+failed instantly — on the comment in `redact.go` that *quotes*
+`r.URL.RawQuery` while explaining the bug. A guard that cannot tell code from
+prose about code has to be either silenced or weakened, and both of those end
+with it deleted. Parsing costs ten lines and has no such failure mode.
+
+**It checks its own wiring.** `if found == 0 { t.Error(...) }`. Without that,
+renaming the field or deleting the call sites makes the test pass while
+proving nothing — the classic way a guard rots into decoration. Mutating the
+field name confirmed it fires.
+
+**An audit, not a guess.** Every `log.*` call in the router was read: the
+feed-loading and startup lines carry feed data, not requests, so the two
+fixed paths were the only ones. The panic handler then *gained* the redacted
+query it never had — a crash line carrying only a path is the hardest line in
+the system to act on, and once the query is safe there is no reason to
+withhold it.
+
+**The client side has a third party in it.** Every map tile is a request to
+`tile.openstreetmap.org` carrying a `Referer`. No coordinates live in this
+app's URL today, so nothing leaks yet — but shareable links would change that
+silently. The instinct is `no-referrer`; the policy forbids it, requiring a
+valid `Referer` that a proxy must not blank. `strict-origin-when-cross-origin`
+sends the origin only: identifies the app as the policy asks, reveals no path.
+Verifying that requirement rather than assuming it is what stopped a
+"hardening" that would have got the app blocked.
+
+**One more interview question:** *your app does not leak anything today — why
+spend time on it?* Because the leak arrives with a feature nobody will connect
+to privacy. Shareable journey links are an obviously good idea, and the person
+adding them will not be thinking about tile servers. A one-line default set
+now costs nothing and removes the failure mode permanently.

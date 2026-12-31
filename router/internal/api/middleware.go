@@ -87,9 +87,16 @@ func withRecover(log *slog.Logger) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if rec := recover(); rec != nil {
+					// The redacted query goes in deliberately. A panic line
+					// carrying only a path is the hardest line in the system
+					// to act on -- you know something crashed and nothing
+					// about what triggered it. Redaction already makes the
+					// query safe to keep, so there is no reason to withhold
+					// the one field that would explain the crash.
 					log.Error("panic serving request",
 						"request_id", requestIDFrom(r.Context()),
 						"path", r.URL.Path,
+						"query", redactQuery(r.URL.RawQuery),
 						"panic", rec)
 					writeError(w, r, log, http.StatusInternalServerError,
 						codeInternal, "internal error", "")
