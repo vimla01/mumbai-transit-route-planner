@@ -6,6 +6,7 @@ import { SearchPanel, type EndpointValue } from "./components/SearchPanel";
 import { JourneyList } from "./components/JourneyList";
 import { stopLabel } from "./lib/format";
 import { isOnline, registerServiceWorker, watchConnectivity } from "./lib/pwa";
+import { searchStatus } from "./lib/status";
 
 export default function App() {
   const [stops, setStops] = useState<Stop[]>([]);
@@ -198,15 +199,15 @@ export default function App() {
             arrives WITH results, explaining why they break the budget. */}
         {note && <p className="hint">{note}</p>}
 
-        {/* The result count, announced politely. Journeys appearing in the
-            sidebar is a visual event; this is the only thing that makes it an
-            audible one. Kept out of the alert above so it never interrupts. */}
+        {/* The result, announced politely. Journeys appearing in the sidebar
+            is a visual event; this is the only thing that makes it an audible
+            one. Kept out of the alert above so it never interrupts.
+
+            A search that finds NOTHING is a result too. The note explaining
+            why renders above in a plain <p> with no role, so searchStatus
+            reads it out here -- otherwise "no journey found" was silence. */}
         <span className="sr-only" role="status" aria-live="polite">
-          {busy
-            ? "Searching"
-            : journeys.length > 0
-              ? `${journeys.length} journey${journeys.length === 1 ? "" : "s"} found`
-              : ""}
+          {searchStatus(busy, journeys.length, note)}
         </span>
 
         {journeys.length > 0 && (

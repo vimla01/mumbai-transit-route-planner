@@ -261,6 +261,9 @@ A React + TypeScript + Leaflet front end in [web/](web/):
 - journey cards that announce a 49-character summary rather than their whole
   itinerary, and that expand their legs through a sibling disclosure instead
   of nesting interactive content inside a button
+- a search result that is announced even when it is empty: the server always
+  explains why nothing was found, but that note rendered in a plain `<p>`, so
+  a screen-reader user heard "Searching" and then silence
 - a map pane that is a labelled landmark rather than an anonymous focus stop:
   Leaflet puts `tabindex="0"` on its container, and the `aria-label` it carried
   was being discarded because a bare `<div>` is `role=generic`, where ARIA does
@@ -279,7 +282,7 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 159 tests over the frontend. Most are pure logic — GTFS
+`make test-web` runs 168 tests over the frontend, and every source file under `web/src/` now has some. Most are pure logic — GTFS
 clock formatting, the WCAG rule that picks badge text colour, the API client's
 query building and error handling, the service worker's caching policy, the station combobox's keyboard rules,
 and the rule that decides when to warn about a stale timetable — and cover

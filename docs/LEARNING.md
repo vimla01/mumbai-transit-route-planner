@@ -3927,3 +3927,73 @@ branches were all caught.
 Because the next person to tidy the markup will delete whatever looks
 redundant. The comment and the test both say why it is there, and the test
 asserts `tabIndex === 0` alongside it so the reason travels with the code.
+
+---
+
+# Silence is not a result
+
+## Concepts
+
+**An empty result is still a result, and it was announced as nothing.**
+The sidebar's live region read:
+
+```jsx
+{busy ? "Searching" : journeys.length > 0 ? `${n} journeys found` : ""}
+```
+
+When a search found no journeys that evaluates to the empty string. The server
+*does* always send a note explaining why — "no journey found; try a later
+departure, a different day, or a larger max_walk" — but it rendered in a plain
+`<p className="hint">` with no role, so it was never announced. A screen-reader
+user heard "Searching", then nothing: audibly identical to the search having
+silently failed, while everybody else could read the explanation on screen.
+
+**The ternary hid the gap.** Three states crammed into one expression, and the
+third is a bare `""` that reads as "nothing to say here" rather than as the
+decision it actually is. Pulling it into `searchStatus(busy, count, note)`
+forced the cases to be named, and the hole was obvious the moment they were.
+The project's own rule already said this — *most tests are pure logic, because
+the silent failures live there* — the live region had simply never been treated
+as logic.
+
+**Ordering matters once results and notes can coexist.** The walking-budget
+note arrives *with* journeys, explaining why they break the budget. So the
+count leads and the note follows; with no journeys the note *is* the result
+and stands alone. `busy` wins over everything, because the previous search's
+results are still in state while a new one runs and re-announcing them would
+say the wrong thing at the wrong moment.
+
+**Unit tests prove the rules; one end-to-end test proves the wiring.**
+`searchStatus` has six unit tests and all six mutants were caught. None of
+them says whether `App` calls it — a correct function nobody invokes passes
+every unit test there is. So one test drives the real component with a stubbed
+network, picks two stations from the combobox as a user would, and reads the
+live region. Reverting `App` to the original inline expression makes exactly
+that test fail, which is the strongest evidence available that it would have
+caught the bug in the first place.
+
+**Test the thing you did not break, too.** One of the three asserts the note
+is *still visible on screen* for sighted users. The obvious bad fix — moving
+the note into the `sr-only` span — would have fixed the announcement and
+quietly removed the explanation from the page. Deleting that `<p>` makes that
+test fail.
+
+## Likely interview questions
+
+**Why not just add `role="status"` to the note's `<p>`?**
+It would work, and it would leave two live regions competing: the count and
+the note would announce independently and in an order nobody controls. One
+region with one composed string is predictable, and it makes "count first,
+note second" an explicit decision rather than a race.
+
+**How do you test an accessibility feature that has no visual form?**
+Query the way the accessibility tree is built. `getAllByRole("status")` finds
+live regions; reading their text is reading what would be spoken. The mistake
+to avoid is asserting on class names or DOM structure, which pass whether or
+not the announcement is right.
+
+**Was this actually a bug for sighted users?**
+No — and that is the point. The note was on screen the whole time and the
+feature looked complete from every angle a developer normally checks. It was
+only broken for people who could not see the screen, which is precisely the
+class of defect that survives review.
