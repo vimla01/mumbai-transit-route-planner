@@ -731,6 +731,34 @@ CI deliberately runs **no benchmarks**. A shared runner's timings would be
 noise, and `docs/BENCHMARKS.md` only ever comes from `make bench` on a known
 machine.
 
+`make bench-check` is the exception, and it checks the half of the report that
+*is* reproducible. A committed generated file has a failure mode nothing else
+here has: it can go stale against its own generator and still look current.
+That is not hypothetical — `runFootpaths` was added to the harness and the
+committed report went months without the section, describing an engine that no
+longer existed.
+
+Timings cannot be verified; they move with the machine, which is why the report
+records its load average. But rounds, routes scanned, nodes settled, edges
+relaxed, feed counts and allocations per query depend on the algorithm, the
+feed and the seed and on nothing else. The report ends with those 30 counters
+under **Reproducible counters**, and `make bench-check` regenerates the report
+and fails if any of them moved:
+
+```
+docs/BENCHMARKS.md is out of date -- 2 counter(s) differ:
+
+  RAPTOR rounds per query: was 4.2, now 3.9
+  stops: was 190, now 191
+```
+
+The claim that these are machine-independent is not taken on faith: a check run
+at load 7.08 matched a reference generated at the same moment, and every
+counter in it matched the report taken at load 0.51.
+
+It needs the feed, so CI cannot run it; it is a local gate before committing a
+benchmark change. The parsing and comparison are unit-tested and run in CI.
+
 "On a known machine" used to mean "trust me". It no longer does: the report
 records the load average at the start and end of the run, so a reader can see
 what the numbers were measured against instead of taking my word for it.

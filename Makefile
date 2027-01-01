@@ -94,6 +94,10 @@ web-build: ## Type-check and build the frontend into web/dist
 bench: ## Measure the engine and write docs/BENCHMARKS.md
 	cd $(ROUTER) && $(GO) run ./bench -feed ../data/gtfs -n $(or $(N),1000) -out ../docs/BENCHMARKS.md
 
+.PHONY: bench-check
+bench-check: ## Fail if docs/BENCHMARKS.md is stale (checks reproducible counters only)
+	cd $(ROUTER) && $(GO) run ./bench -feed ../data/gtfs -n $(or $(N),1000) -check ../docs/BENCHMARKS.md
+
 .PHONY: bench-go
 bench-go: ## Go benchmarks: ns/op, allocs/op, custom work counters
 	cd $(ROUTER) && $(GO) test ./internal/... -run XXX -bench . -benchmem

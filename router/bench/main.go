@@ -46,6 +46,7 @@ func main() {
 		n       = flag.Int("n", 1000, "number of random transit queries")
 		walkN   = flag.Int("walk-n", 256, "number of random walk-graph queries")
 		out     = flag.String("out", "", "also write a Markdown report here")
+		check   = flag.String("check", "", "verify this report's reproducible counters instead of writing one")
 	)
 	flag.Parse()
 
@@ -64,7 +65,11 @@ func main() {
 	var b strings.Builder
 	w := func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
-		fmt.Print(line)
+		// In -check mode the report is a means, not the output: printing it
+		// would bury the one line that matters.
+		if *check == "" {
+			fmt.Print(line)
+		}
 		b.WriteString(line)
 	}
 
@@ -86,6 +91,8 @@ func main() {
 		runDoorToDoor(w, feed, graph, *n/10)
 	}
 
+	writeFingerprint(w)
+
 	w("\n---\n\nRe-run with `make bench`. ")
 	w("Numbers move with the machine; the ratios between algorithms are the point.\n")
 	// The finishing load includes this benchmark's own work, so it is always
@@ -97,6 +104,10 @@ func main() {
 	w("decaying average, so these two being close is the expected result -- it\n")
 	w("says nothing else grabbed the machine midway. A large jump would mean the\n")
 	w("tail percentiles above are measuring that something, not the router.\n")
+
+	if *check != "" {
+		os.Exit(runCheck(*check))
+	}
 
 	if *out != "" {
 		if err := os.WriteFile(*out, []byte(b.String()), 0o644); err != nil {
@@ -121,6 +132,13 @@ func writeMachine(w func(string, ...any), feed *gtfs.Feed, st gtfs.Stats, loadBe
 	w("| GTFS routes | %d |\n", st.GTFSRoutes)
 	w("| RAPTOR routes | %d |\n", st.RaptorRoutes)
 	w("| Footpaths | %d |\n", st.Footpaths)
+	fpAdd("feed version", feed.FeedVersion)
+	fpAdd("stops", st.Stops)
+	fpAdd("trips", st.Trips)
+	fpAdd("stop times", st.StopTimes)
+	fpAdd("GTFS routes", st.GTFSRoutes)
+	fpAdd("RAPTOR routes", st.RaptorRoutes)
+	fpAdd("footpaths", st.Footpaths)
 	w("| Measured | %s |\n", time.Now().Format("2006-01-02 15:04 MST"))
 	w("| Load average (1 / 5 / 15 min) | %s |\n", loadBefore)
 	w("\n")
@@ -257,6 +275,12 @@ func runTransit(w func(string, ...any), feed *gtfs.Feed, n int) {
 	w("| rounds | %.1f | nodes settled | %.0f |\n", rapRounds.perQuery(), dijNodes.perQuery())
 	w("| routes scanned | %.0f | edges relaxed | %.0f |\n", rapRoutes.perQuery(), dijEdges.perQuery())
 	w("| stops visited | %.0f | | |\n", rapStops.perQuery())
+	fpAdd("RAPTOR rounds per query", fmt.Sprintf("%.1f", rapRounds.perQuery()))
+	fpAdd("RAPTOR routes scanned per query", fmt.Sprintf("%.0f", rapRoutes.perQuery()))
+	fpAdd("RAPTOR stops visited per query", fmt.Sprintf("%.0f", rapStops.perQuery()))
+	fpAdd("TD-Dijkstra nodes settled per query", fmt.Sprintf("%.0f", dijNodes.perQuery()))
+	fpAdd("TD-Dijkstra edges relaxed per query", fmt.Sprintf("%.0f", dijEdges.perQuery()))
+	fpAdd("queries where the two agree", fmt.Sprintf("%d of %d", agree, len(queries)))
 	w("\n")
 
 	rate := 100.0
@@ -383,6 +407,10 @@ func runFootpaths(w func(string, ...any), feed *gtfs.Feed, n int) {
 	w("| | closure | Dijkstra |\n|---|---|---|\n")
 	w("| footpath entries the feed must hold | %d | %d |\n", len(feed.Footpaths), len(feed.DirectFootpaths))
 	w("| footpath edges relaxed per query | %.0f | %.0f |\n", closR.perQuery(), dijR.perQuery())
+	fpAdd("closure footpath entries", len(feed.Footpaths))
+	fpAdd("direct footpath entries", len(feed.DirectFootpaths))
+	fpAdd("footpath edges relaxed, closure", fmt.Sprintf("%.0f", closR.perQuery()))
+	fpAdd("footpath edges relaxed, Dijkstra", fmt.Sprintf("%.0f", dijR.perQuery()))
 	w("\n")
 	w("The closure stores %.1fx the edges to save ", float64(len(feed.Footpaths))/float64(max(1, len(feed.DirectFootpaths))))
 	w("the heap. That trade is good at this size and gets worse quadratically:\n")
@@ -477,6 +505,9 @@ func runAllocations(w func(string, ...any), feed *gtfs.Feed) {
 	w("| RAPTOR (pooled searcher) | %d | %d | %d |\n", rapPooled.NsPerOp(), rapPooled.AllocedBytesPerOp(), rapPooled.AllocsPerOp())
 	w("| RAPTOR (fresh searcher per query) | %d | %d | %d |\n", rapFresh.NsPerOp(), rapFresh.AllocedBytesPerOp(), rapFresh.AllocsPerOp())
 	w("| TD-Dijkstra (pooled searcher) | %d | %d | %d |\n", dij.NsPerOp(), dij.AllocedBytesPerOp(), dij.AllocsPerOp())
+	fpAdd("allocs/op, RAPTOR pooled", rapPooled.AllocsPerOp())
+	fpAdd("allocs/op, RAPTOR fresh", rapFresh.AllocsPerOp())
+	fpAdd("allocs/op, TD-Dijkstra pooled", dij.AllocsPerOp())
 	w("\n")
 	w("The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in\n")
 	w("a `sync.Pool`: reusing one turns %d allocations per query into %d.\n\n",
@@ -556,6 +587,12 @@ func runWalk(w func(string, ...any), g *walk.Graph, n int) {
 		ratio(time.Duration(dNodes.perQuery()*1000), time.Duration(aNodes.perQuery()*1000)))
 	w("\n")
 	w("**Distances identical on %d of %d connected pairs.** ", agree, found)
+	fpAdd("walk graph nodes", g.NumNodes())
+	fpAdd("walk graph directed edges", g.NumEdges())
+	fpAdd("walk pairs connected", fmt.Sprintf("%d of %d", found, len(pairs)))
+	fpAdd("A* nodes settled per query", fmt.Sprintf("%.0f", aNodes.perQuery()))
+	fpAdd("Dijkstra nodes settled per query", fmt.Sprintf("%.0f", dNodes.perQuery()))
+	fpAdd("walk pairs with identical distance", fmt.Sprintf("%d of %d", agree, found))
 	w("A* is only correct while its heuristic never over-estimates, so this\n")
 	w("agreement is the evidence for that, not an assumption.\n\n")
 	// The heuristic is not free, so say where it pays and where it does not.
@@ -644,6 +681,10 @@ func runDoorToDoor(w func(string, ...any), feed *gtfs.Feed, g *walk.Graph, n int
 	w("| max | %s us |\n", micros(t.max()))
 	w("| walk nodes settled per plan | %.0f |\n", walkNodes.perQuery())
 	w("| RAPTOR routes scanned per plan | %.0f |\n", raptorRoutes.perQuery())
+	fpAdd("door-to-door plans returned", fmt.Sprintf("%d of %d", ok, ok+failed))
+	fpAdd("stations the walk graph reaches", fmt.Sprintf("%d of %d", cov.Covered, cov.Total))
+	fpAdd("walk nodes settled per plan", fmt.Sprintf("%.0f", walkNodes.perQuery()))
+	fpAdd("RAPTOR routes scanned per plan", fmt.Sprintf("%.0f", raptorRoutes.perQuery()))
 	w("\n")
 	w("A plan is several A* searches plus one multi-source RAPTOR run, so it\n")
 	w("costs more than a bare stop-to-stop query -- that is the price of\n")
@@ -662,4 +703,38 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// runCheck compares the committed report's reproducible counters with the
+// run that just happened, and returns the process exit code.
+//
+// It deliberately says nothing about timings. Those move with the machine and
+// checking them would make this fail on any laptop but one, which is the
+// fastest way to get a check deleted.
+func runCheck(path string) int {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: reading %s: %v\n", path, err)
+		return 2
+	}
+	committed, err := parseFingerprint(string(data))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
+		return 2
+	}
+
+	diffs := diffFingerprints(committed, fingerprint)
+	if len(diffs) == 0 {
+		fmt.Printf("%s is up to date: %d reproducible counters match.\n", path, len(fingerprint))
+		return 0
+	}
+
+	fmt.Fprintf(os.Stderr, "%s is out of date -- %d counter(s) differ:\n\n", path, len(diffs))
+	for _, d := range diffs {
+		fmt.Fprintf(os.Stderr, "  %s\n", d)
+	}
+	fmt.Fprintf(os.Stderr, "\nThese numbers do not depend on the machine, so a difference means the\n")
+	fmt.Fprintf(os.Stderr, "feed, the algorithm or the harness changed since the report was written.\n")
+	fmt.Fprintf(os.Stderr, "Run `make bench` on a quiet machine and commit the result.\n")
+	return 1
 }

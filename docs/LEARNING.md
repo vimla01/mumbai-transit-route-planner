@@ -3997,3 +3997,76 @@ No — and that is the point. The note was on screen the whole time and the
 feature looked complete from every angle a developer normally checks. It was
 only broken for people who could not see the screen, which is precisely the
 class of defect that survives review.
+
+---
+
+# Checking the half of a benchmark that reproduces
+
+## Concepts
+
+**A committed generated file can rot silently.** `docs/BENCHMARKS.md` is
+produced by `go run ./bench` and checked in. The rule "never hand-edit it"
+protects the numbers from being massaged and does nothing about a different
+failure: the generator grew a whole section — the closure-versus-Dijkstra
+comparison — and the committed report went months without it, describing an
+engine that no longer existed. Checking in generated output means owning the
+question *generated when, and from what?*
+
+**Split the report into the part that reproduces and the part that does not.**
+Timings cannot be verified: they move with the machine, which is the entire
+reason the report records its load average. But rounds, routes scanned, nodes
+settled, edges relaxed, feed counts and allocations per query depend on the
+algorithm, the feed and the seed — and on nothing else. Thirty such counters
+now close the report, and `make bench-check` regenerates it and fails if any
+moved.
+
+This is the design constraint that matters: **a check that fails on every
+machine but one gets deleted.** Restricting it to reproducible values is what
+makes it survivable, and restricting it is only possible because the two kinds
+of number were separated deliberately.
+
+**The machine-independence claim was tested, not assumed.** The verification
+happened to run on a badly loaded machine — load 7.08, Chrome at 68% — and
+every counter still matched a reference generated moments earlier, and matched
+the committed report taken at load 0.51. Timings in those runs differed by more
+than 2×. That is the evidence the split is real.
+
+**`allocs/op` is in; `B/op` and `ns/op` are out.** Allocation *counts* are
+deterministic. Bytes are not — `B/op` for the pooled TD-Dijkstra was observed
+at 7 on one run and 6 on another. One byte is enough to make a check fail for
+no reason, and a check that cries wolf is worse than none.
+
+**Record the counter next to the line that prints it.** Each `fpAdd` sits
+beside the `w()` emitting the same number, so the two cannot drift apart
+without somebody seeing both. The counters live in package state rather than
+being threaded through eight reporting functions: this is a one-shot command
+with one report, and a collector parameter on every signature would be noise
+buying no isolation that matters.
+
+**An unreadable report is an error, not an empty result.** A report generated
+before this existed has no section. Treating that as "no counters, nothing
+differs" would make the check silently vacuous — the same rot as a guard that
+passes when its target is renamed. It errors instead, and the message says to
+run `make bench`.
+
+## Likely interview questions
+
+**Why not check the timings too and allow a tolerance?**
+Because picking the tolerance is picking between false alarms and a check that
+never fires. Earlier measurements on this project showed the footpath p99
+ratio swinging 0.77×–2.42× on identical code, so any tolerance wide enough to
+survive that is wide enough to miss a real regression. Separating the
+reproducible counters sidesteps the question instead of answering it badly.
+
+**Why is this not in CI?**
+It needs the GTFS feed, which is gitignored because the timetable comes from a
+proprietary source. CI runs the parsing and comparison unit tests, which need
+no data; the full check is a local gate. Saying exactly what a green badge does
+and does not prove is a theme of this repo's CI, and this is part of it.
+
+**What would this actually have caught?**
+The missing footpath section, on the first run after the harness changed — a
+new counter appears that the committed report has never seen, which the diff
+reports by name. It would also catch a feed rebuild changing trip counts, and
+any algorithm change that altered work done per query while leaving answers
+correct.
