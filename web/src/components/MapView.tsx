@@ -46,6 +46,12 @@ export function MapView({
   // `picking`; keeping it in a ref lets the map keep one stable listener.
   const pickRef = useRef(onPick);
   pickRef.current = onPick;
+  // Same treatment for onPickStop, and for a second reason beyond stability:
+  // it is a dependency of the station effect below, and it changes whenever
+  // `picking`, `from` or `to` change. Left in the dependency list it cleared
+  // and rebuilt all 191 circle markers on every single pick.
+  const pickStopRef = useRef(onPickStop);
+  pickStopRef.current = onPickStop;
 
   useEffect(() => {
     if (mapRef.current || !containerRef.current) return;
@@ -100,11 +106,13 @@ export function MapView({
           // Stop the map's own click handler from also firing, or clicking a
           // station would set a bare coordinate instead of the station.
           L.DomEvent.stopPropagation(e);
-          onPickStop(s);
+          pickStopRef.current(s);
         })
         .addTo(layer);
     }
-  }, [stops, onPickStop]);
+    // Only `stops` -- the handler comes from a ref, so changing it no longer
+    // rebuilds the markers.
+  }, [stops]);
 
   // Origin and destination markers.
   useEffect(() => {
@@ -178,10 +186,33 @@ export function MapView({
     }
   }, [journey, stops]);
 
-  return <div ref={containerRef} className="map" aria-label="Journey map" />;
+  // role="region" is load-bearing, not decoration. Leaflet puts tabindex="0"
+  // on its container, so a keyboard user lands here -- and a bare <div> maps
+  // to role=generic, where ARIA does not support aria-label at all. The label
+  // was being ignored, leaving a focusable element with no name and no role
+  // (WCAG 4.1.2). A landmark role makes the label count and lets screen-reader
+  // users jump to the map directly.
+  //
+  // Not role="application": that tells assistive technology to pass every
+  // keystroke through to the widget, which would cost more than it buys when
+  // every endpoint is also reachable from the station combobox.
+  return (
+    <div
+      ref={containerRef}
+      className="map"
+      role="region"
+      aria-label="Journey map"
+    />
+  );
 }
 
-function legTooltip(leg: Journey["legs"][number]): string {
+/** The text shown when hovering a leg on the map.
+ *
+ * Exported for testing: the metro/suburban branch and the train_number ->
+ * trip_id fallback are exactly the kind of quiet wrong-ness that a rendered
+ * map will not show you.
+ */
+export function legTooltip(leg: Journey["legs"][number]): string {
   if (leg.kind === "walk") {
     const d = leg.metres ? ` · ${metres(leg.metres)}` : "";
     return `Walk${d} · ${clock(leg.depart)}–${clock(leg.arrive)}`;

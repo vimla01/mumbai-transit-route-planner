@@ -261,6 +261,10 @@ A React + TypeScript + Leaflet front end in [web/](web/):
 - journey cards that announce a 49-character summary rather than their whole
   itinerary, and that expand their legs through a sibling disclosure instead
   of nesting interactive content inside a button
+- a map pane that is a labelled landmark rather than an anonymous focus stop:
+  Leaflet puts `tabindex="0"` on its container, and the `aria-label` it carried
+  was being discarded because a bare `<div>` is `role=generic`, where ARIA does
+  not support it
 - a **longest transfer walk** control (1 km / 2 km / 3 km / no limit) wired to
   the engine's `max_transfer_walk`, defaulting to the same 2 km the engine
   uses so the UI and `curl` answer alike. When every route needs a longer walk
@@ -275,7 +279,7 @@ make web     # front end on :5173, proxying /api to the engine
 The dev server proxies `/api`, so the browser sees one origin and the engine
 needs no CORS headers during development.
 
-`make test-web` runs 148 tests over the frontend. Most are pure logic — GTFS
+`make test-web` runs 159 tests over the frontend. Most are pure logic — GTFS
 clock formatting, the WCAG rule that picks badge text colour, the API client's
 query building and error handling, the service worker's caching policy, the station combobox's keyboard rules,
 and the rule that decides when to warn about a stale timetable — and cover

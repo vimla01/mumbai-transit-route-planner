@@ -3866,3 +3866,64 @@ spend time on it?* Because the leak arrives with a feature nobody will connect
 to privacy. Shareable journey links are an obviously good idea, and the person
 adding them will not be thinking about tile servers. A one-line default set
 now costs nothing and removes the failure mode permanently.
+
+---
+
+# The label that was announced to nobody
+
+## Concepts
+
+**`aria-label` does nothing on a bare `<div>`.** The map container was
+`<div className="map" aria-label="Journey map" />`. A `<div>` with no role
+maps to `role=generic`, and ARIA does not support `aria-label` there — the
+name is discarded. The attribute was present, spell-checked, and inert.
+
+**Leaflet had already made it focusable.** Dumping the rendered container
+showed what actually ships:
+
+```
+{"class":"map leaflet-container ...","aria-label":"Journey map","tabindex":"0"}
+queryable by role region?: 0
+```
+
+So a keyboard user tabs *into* the map and hears nothing: a focusable element
+with no accessible name and no role, which is WCAG 4.1.2. `role="region"` makes
+the label count and turns the pane into a landmark people can jump to.
+
+Not `role="application"` — that tells assistive technology to pass every
+keystroke through to the widget, which costs more than it buys when every
+endpoint is also reachable from the station combobox.
+
+**A test can confirm the attribute and miss the defect.** `getByLabelText`
+found "Journey map" perfectly well *before* the fix, because Testing Library
+matches the attribute. `getByRole("region", { name })` goes through the
+accessible-name computation and fails when the role cannot carry a name. When
+testing accessibility, query the way the accessibility tree is built, not the
+way the DOM is written — otherwise the test agrees with the bug.
+
+**A dependency array can be a performance bug.** The station effect listed
+`onPickStop`, and `App` rebuilds that callback whenever `picking`, `from` or
+`to` change — which is every pick. So every pick cleared and recreated all 191
+circle markers. Moving the handler into a ref (the pattern `onPick` already
+used) leaves only `stops` in the list. Spying on `L.circleMarker` makes it
+visible: 5 markers stay 5 across a re-render, where before they became 10.
+
+## Likely interview questions
+
+**How did you find a dead ARIA attribute?**
+By rendering the component and asking for it by role rather than by label.
+The label query passed either way; the role query is the one that models what
+a screen reader does. Printing the container's real attributes also showed
+Leaflet's `tabindex="0"`, which is what turned "cosmetic" into "WCAG failure".
+
+**Why test a map at all, when jsdom does no layout?**
+You don't test the pixels. You test the container's contract with assistive
+technology, and the pure string logic — `legTooltip` branches on metro versus
+suburban and falls back from `train_number` to `trip_id`, and a rendered map
+will never show you it picked the wrong one. Seven mutations against those
+branches were all caught.
+
+**Why is `role="region"` load-bearing rather than decoration?**
+Because the next person to tidy the markup will delete whatever looks
+redundant. The comment and the test both say why it is there, and the test
+asserts `tabIndex === 0` alongside it so the reason travels with the code.
