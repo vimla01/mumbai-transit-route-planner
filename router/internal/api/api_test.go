@@ -257,6 +257,33 @@ func TestParameterErrors(t *testing.T) {
 		{"k too large", "/route?from=SOUTH&to=NORTH&k=999", http.StatusBadRequest, "invalid_parameter", "k"},
 		{"k not a number", "/route?from=SOUTH&to=NORTH&k=lots", http.StatusBadRequest, "invalid_parameter", "k"},
 		{"max_walk too large", "/route?from=SOUTH&to=NORTH&max_walk=99999", http.StatusBadRequest, "invalid_parameter", "max_walk"},
+		// All three of these were answered 200 before gtfs.maxHour existed.
+		// The first overflowed int32 and came back as "-193047:-28:-16" with
+		// a journey lasting 695004496 seconds; the second landed exactly on
+		// the Invalid sentinel and rendered as "--:--:--"; the third is
+		// merely past the bound. The parser is fuzzed separately -- these
+		// rows exist because the hole was reachable from a URL, and that is
+		// the property worth pinning at this layer.
+		{"depart overflows int32", "/route?from=SOUTH&to=NORTH&depart=999999:00:00", http.StatusBadRequest, "invalid_parameter", "depart"},
+		{"depart hits the Invalid sentinel", "/route?from=SOUTH&to=NORTH&depart=596523:14:07", http.StatusBadRequest, "invalid_parameter", "depart"},
+		{"depart past the 48-hour bound", "/route?from=SOUTH&to=NORTH&depart=49:00:00", http.StatusBadRequest, "invalid_parameter", "depart"},
+		// strconv.ParseFloat accepts "NaN", and `v < lo || v > hi` does not
+		// reject it, because every comparison with NaN is false. So NaN
+		// walked through all three float bounds checks. max_walk=NaN was the
+		// costly one: it answered 200 with zero journeys and
+		// access_candidates: 0, because every `distance <= maxWalk` was
+		// false -- "no journey found" when the truth was "that is not a
+		// number". The coordinates merely misreported a 422.
+		{"NaN latitude", "/route?from=NaN,72.8&to=NORTH", http.StatusBadRequest, "invalid_parameter", "from"},
+		{"NaN longitude", "/route?from=19.0,NaN&to=NORTH", http.StatusBadRequest, "invalid_parameter", "from"},
+		{"NaN destination", "/route?from=SOUTH&to=NaN,NaN", http.StatusBadRequest, "invalid_parameter", "to"},
+		{"NaN max_walk", "/route?from=SOUTH&to=NORTH&max_walk=NaN", http.StatusBadRequest, "invalid_parameter", "max_walk"},
+		{"NaN max_transfer_walk", "/route?from=SOUTH&to=NORTH&max_transfer_walk=NaN", http.StatusBadRequest, "invalid_parameter", "max_transfer_walk"},
+		// Infinity was already rejected, but only because `+Inf > hi` is
+		// true -- an accident of the bound's direction. Pinned so that a
+		// future bound written the other way round cannot reopen it.
+		{"infinite latitude", "/route?from=Inf,72.8&to=NORTH", http.StatusBadRequest, "invalid_parameter", "from"},
+		{"infinite max_walk", "/route?from=SOUTH&to=NORTH&max_walk=Inf", http.StatusBadRequest, "invalid_parameter", "max_walk"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,6 +311,28 @@ func TestParameterErrors(t *testing.T) {
 			}
 			if body.Error.RequestID == "" {
 				t.Error("error has no request id to quote back at us")
+			}
+		})
+	}
+}
+
+// TestPastMidnightDepartureIsAccepted guards the OTHER side of the 48-hour
+// bound. GTFS writes an 01:40 arrival on the following morning as 25:40:00 --
+// Mumbai's own feed runs to 25:49:00 -- so a bound that rejected those would
+// break the feeds this engine exists to read. Bounding an input is easy to
+// overshoot, and an overshoot here would look like "no journey found" rather
+// than an error.
+//
+// The assertion is the status code, not the journeys: whether the synthetic
+// test feed happens to run a train at 25:40 is beside the point.
+func TestPastMidnightDepartureIsAccepted(t *testing.T) {
+	h := testServer(t, api.Options{})
+	for _, depart := range []string{"24:00:00", "25:40:00", "47:59:59", "48:00:00"} {
+		t.Run(depart, func(t *testing.T) {
+			rec := get(t, h, "/route?from=SOUTH&to=NORTH&day=monday&depart="+depart)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("depart=%s: status = %d, want 200 (body %s)",
+					depart, rec.Code, rec.Body.String())
 			}
 		})
 	}

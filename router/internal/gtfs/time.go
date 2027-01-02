@@ -20,7 +20,27 @@ type Seconds int32
 // algorithms: anything real beats it, and it never accidentally wins.
 const Invalid Seconds = 1<<31 - 1
 
-// ParseTime reads a GTFS HH:MM:SS value, where HH may exceed 23.
+// maxHour bounds what a GTFS clock may claim.
+//
+// The format deliberately allows hours past 23 -- a train leaving at 23:50 and
+// arriving at 01:40 the next morning is written 25:40:00 -- so 24 would be the
+// wrong bound. But the hours field is otherwise unbounded, and Seconds is an
+// int32, so without a ceiling an absurd value wraps SILENTLY:
+//
+//	ParseTime("999999:00:00") -> -694970896, no error   (a negative time of day)
+//	ParseTime("596523:14:07") -> 2147483647, no error   (exactly Invalid)
+//
+// The second is the nastier one: it lands on the sentinel that means "never",
+// so a real time becomes indistinguishable from an unreachable one. Both were
+// reachable from the API's ?depart= parameter, which answered 200 and rendered
+// "-193047:-28:-16" and "--:--:--" back to the caller.
+//
+// 48 is two whole service days, which no schedule needs -- the real Mumbai
+// feed's latest call is 25:49:00. Beyond that is a broken feed or a hostile
+// query, and both are better served by an error than by a negative time.
+const maxHour = 48
+
+// ParseTime reads a GTFS HH:MM:SS value, where HH may exceed 23 but not maxHour.
 func ParseTime(s string) (Seconds, error) {
 	s = strings.TrimSpace(s)
 	parts := strings.Split(s, ":")
@@ -39,7 +59,7 @@ func ParseTime(s string) (Seconds, error) {
 	if err != nil {
 		return 0, fmt.Errorf("malformed second in %q: %w", s, err)
 	}
-	if h < 0 || m < 0 || m > 59 || sec < 0 || sec > 59 {
+	if h < 0 || h > maxHour || m < 0 || m > 59 || sec < 0 || sec > 59 {
 		return 0, fmt.Errorf("out-of-range GTFS time %q", s)
 	}
 	return Seconds(h*3600 + m*60 + sec), nil

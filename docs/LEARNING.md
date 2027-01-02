@@ -4099,3 +4099,233 @@ at the one outstanding action: `make bench` on a quiet machine.
 numbers in it, and a README with no numbers is worse. The duplication earns
 its place; it just needs a link back to the source that a human will not
 forget to follow.
+
+## A green badge for a container that had never served anything
+
+The CI job for the Docker image did two things: build it, and check that
+running it with no feed exits non-zero. I had read that job several times
+without noticing that **both assertions are failure paths**. Nothing in CI had
+ever asked the container to plan a journey. An image that built cleanly,
+started, parsed its flags, and then returned "no journey found" to every query
+would have passed — with a green badge and a step named "It starts".
+
+This is the same family as the two checkers already written up above, but one
+level further out: not *a check that silently verifies nothing*, but *a set of
+checks that collectively test only the half where things go wrong*. Failure
+paths are easier to assert on — a non-zero exit needs no fixture — which is
+exactly why a suite drifts towards them.
+
+**The licensing constraint is what made the gap persist.** `data/gtfs` is
+gitignored because it is derived from a proprietary archive, so the honest
+answer had always been "CI cannot route; it has no feed". That is true, and it
+quietly became a reason not to try. The feed CI cannot have is *the real one*.
+Nothing stopped the repository from owning a small one of its own.
+
+### Why a static fixture and not the generator
+
+`internal/feedtest` already builds synthetic feeds, and reusing it was the
+first instinct. Its `Write` takes a `*testing.T`, so it is reachable from Go
+tests and from nothing else — certainly not from a container. The options were
+to expose it as a command in the shipped module, or to write the feed out once
+as plain CSV.
+
+The CSV won on a property I did not expect to care about: **the expected
+answer is readable**. `T1` calls at S1 09:00 and S3 09:20; the assertion says
+09:20:00. Anyone can check the test against the fixture by eye. A generated
+fixture would have made the expected value something you must run the
+generator to learn, which is how an assertion ends up being whatever the code
+happened to return.
+
+### Getting the fixture wrong twice, visibly
+
+The first draft put the three stops 1 km apart. The router answered correctly
+and **walked the entire 2.1 km**, arriving 09:18:32 — 88 seconds before the
+train. A passing test, a plausible-looking journey, and RAPTOR contributing
+nothing to the result. Widening the stops to 3 km apart makes the ride the
+only sensible plan.
+
+The fixture also declares no `feed_start_date`. An earlier phase taught the
+engine to notice an expired feed; a dated fixture would inherit that and the
+smoke test would start failing some months from now for a reason that has
+nothing to do with the image. **A test fixture with a date in it has a
+shelf life.**
+
+### Likely interview questions
+
+- *Your CI was green. What was it not testing?* — The image's success path.
+  Build plus "fails without a feed" are both failure assertions; nothing
+  proved the container could answer a query.
+- *Why not just assert HTTP 200?* — Because the router returning the wrong
+  journey is a more likely bug than the router returning nothing, and 200
+  cannot tell them apart. The check asserts exact times and trip ids.
+- *How do you know the smoke test works?* — By breaking it: four mutations of
+  the fixture, each caught with a specific message naming the field and both
+  values. An assertion never observed failing is an assumption.
+- *Why can't CI use the real data?* — It is derived from a proprietary
+  archive and is gitignored. That constraint is real, but it only rules out
+  *that* feed, not every feed.
+
+## A sentinel a real value could reach
+
+`Seconds` is an `int32` counting from the start of the service day, and
+`Invalid` is `1<<31 - 1` — the maximum. That choice is written up a few
+hundred lines into the type's own comment and it is a good one: routing
+compares times with `<` everywhere, so making "never" the largest possible
+value means it loses every comparison without a single special case.
+
+What nobody checked is whether a *real* time could reach it.
+
+`ParseTime` bounded minutes to 59 and seconds to 59, and bounded hours only
+below, at `h < 0`. Hours legitimately exceed 23 in GTFS — `25:40:00` is how a
+train arriving at 01:40 the next morning is written — so there was no obvious
+ceiling to apply, and none was applied. Two consequences, both silent:
+
+```
+ParseTime("999999:00:00") -> -694970896   int32 wraparound, no error
+ParseTime("596523:14:07") -> 2147483647   exactly Invalid, no error
+```
+
+The first is an ordinary overflow. The second is the interesting one: it is not
+a crash, not a wrong number, but **a collision with the meaning of a number**.
+A feed containing that string would describe a train the router would treat as
+not existing.
+
+### The lesson about sentinels
+
+A sentinel is a value given a second meaning. That is safe exactly as long as
+the first meaning cannot produce it — and that is a *parser* obligation, not a
+property of the constant. `Invalid = MaxInt32` is correct. `ParseTime` letting
+a caller construct `MaxInt32` is what broke it. The two pieces of code are in
+the same file, eighty lines apart, and each is defensible on its own.
+
+So: **whenever a type reserves a value, something must stop the input from
+reaching it**, and that something belongs at the boundary where untrusted text
+becomes the type.
+
+### Why this was reachable from the internet
+
+`parseDeparture` in the API hands `?depart=` straight to `ParseTime`. It
+carefully checks the number of colons and then trusts the rest. So
+`?depart=999999:00:00` answered **200** with `"depart":"-193047:-28:-16"` —
+negative minutes and seconds, rendered by a `%02d` format that never
+anticipated a negative — and a journey of 695,004,496 seconds. The sentinel
+case answered 200 with `"depart":"--:--:--"`, leaking an internal marker into
+a public response.
+
+Input validation had been done at the API layer for coordinates, `k`,
+`max_walk` and `day`. `depart` looked validated because it had a parse step.
+**A parse is not a validation**; it only rejects what it cannot read, and this
+parser could read nonsense perfectly well.
+
+### Why a fuzz target, and what it asserts
+
+A table test checks the rows somebody thought of. Nobody thinks of
+`596523:14:07`. The fuzz target states the contract instead:
+
+- a time that parsed is not negative,
+- it is not the sentinel,
+- it is inside the documented bound,
+- and it survives `String()` then `ParseTime` unchanged.
+
+That last one matters more than it looks: it is precisely the round trip the
+API performs when it echoes a departure back to the caller.
+
+1.5M executions found nothing beyond the two seeds. That is the usual outcome
+and is not a waste: the value is the *stated contract* plus a corpus that runs
+as ordinary unit tests. Deleting the bound makes four named seeds fail.
+
+**Fuzzing is not in CI.** A time-boxed random search does not give the same
+answer twice, and a gate that fails unpredictably gets switched off. It lives
+behind `make fuzz`; only the seeds are a gate.
+
+### Likely interview questions
+
+- *Why not bound hours at 24?* — GTFS requires times past midnight to be
+  written as 24+; the real Mumbai feed runs to `25:49:00`. The bound is 48,
+  two whole service days, with a test asserting `24:00:00` through `48:00:00`
+  are still accepted — over-rejecting here would look like "no journey found"
+  rather than an error, which is harder to notice than a crash.
+- *Is `MaxInt32` a bad choice of sentinel?* — No; it makes "never" lose every
+  `<` comparison for free. The bug was that nothing stopped a parse from
+  reaching it.
+- *Why is a fuzz target better than more table rows here?* — Because the
+  failure was at a value no one would enumerate. Fuzzing searches the space;
+  the table records what the search found.
+- *How do you know the fuzz target works?* — Removing the bound makes four
+  seeds fail with specific messages. An assertion never seen failing is an
+  assumption.
+
+## The same bug in a different type, found by asking one question
+
+The clock fix was barely committed before the obvious follow-up question paid
+off: *where else does a bounds check decide whether untrusted input is
+acceptable?*
+
+The route handler parses three floats — two coordinates, `max_walk`,
+`max_transfer_walk` — and all three looked like this:
+
+```go
+v, err := strconv.ParseFloat(raw, 64)
+if err != nil || v < lo || v > hi {
+    reject()
+}
+```
+
+`ParseFloat` accepts the string `"NaN"`. **Every comparison with NaN is
+false** — `NaN < lo` is false, `NaN > hi` is false — so the rejection never
+fires. The validation was present. It just was not validation.
+
+### Why one of the three was much worse than the others
+
+`?from=NaN,NaN` degraded into a 422 saying the origin was "more than 500 m
+from any walkable street". Wrong status, misleading message, no real harm.
+
+`?max_walk=NaN` answered **200 with an empty journey list**. NaN became the
+walking budget, every `distance <= maxWalk` comparison was false, and the
+search reported `access_candidates: 0`. The caller was told *no journey
+found*. The identical query with a sane `max_walk` returns a journey.
+
+That distinction is the lesson worth keeping: **the dangerous failure is the
+one that looks like a legitimate answer.** An error is self-announcing; "no
+results" is not.
+
+### Infinity was safe by accident
+
+`+Inf` was rejected everywhere — because `+Inf > hi` is true. Nothing was
+written to catch it; it fell out of which direction the bound happened to
+point. A bound later rewritten as `if !(v >= lo && v <= hi)` would behave
+differently, and nobody would have thought to re-check. Safety by luck is
+indistinguishable from safety by design until the day it isn't, so both NaN
+and Inf now have tests.
+
+### The guard found a site I had not
+
+Having fixed three call sites, I wrote an AST test insisting
+`strconv.ParseFloat` appears nowhere in the package except inside the new
+`parseFinite` helper. It failed immediately — on a **fourth** site in
+`redact.go` that I had not looked at.
+
+`splitPair` pulls a coordinate pair out of a log message so it can be coarsened
+to ~1.1 km. Given `NaN,NaN` it would have parsed happily and written
+`"NaN,NaN"` into the log formatted to two decimal places, as though it were a
+real coarsened position. Harmless in itself, but it is the third time in this
+project that a guard written to prevent a regression instead found a present
+bug. They are cheap, and they do not only look forward.
+
+### Likely interview questions
+
+- *Why doesn't `v < lo || v > hi` reject NaN?* — IEEE 754 defines every
+  ordered comparison involving NaN as false, including `NaN != NaN` being
+  true. So a range check expressed as two rejections never fires, while one
+  expressed as `!(v >= lo && v <= hi)` would. The first form is more common
+  and is the one with the hole.
+- *Which of the three was the real bug?* — `max_walk`. A silent 200 with no
+  journeys is worse than a wrong error code, because the caller has no signal
+  that anything went wrong.
+- *Why an AST test rather than grep?* — The helper's own doc comment names
+  `strconv.ParseFloat` twice while explaining the bug; a text match trips on
+  prose about code. The parser is asked not to return comments.
+- *How do you know the guard works?* — Reintroducing a raw `ParseFloat` at a
+  call site fails it with a file and line, and independently fails the
+  behavioural test `TestParameterErrors/NaN_max_walk`. Two different tests,
+  one from the inside and one from the outside.

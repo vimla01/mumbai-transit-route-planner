@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -143,7 +144,7 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 		opt.MaxAccessStations = k
 	}
 	if v := q.Get("max_walk"); v != "" {
-		m, err := strconv.ParseFloat(v, 64)
+		m, err := parseFinite(v)
 		if err != nil || m <= 0 || m > s.opt.MaxAccessMetres {
 			writeError(w, r, s.log, http.StatusBadRequest, codeInvalidParameter,
 				fmt.Sprintf("max_walk must be metres between 1 and %.0f", s.opt.MaxAccessMetres), "max_walk")
@@ -157,7 +158,7 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 	// included -- the search is correct either way, this only decides what we
 	// are willing to recommend.
 	if v := q.Get("max_transfer_walk"); v != "" {
-		m, err := strconv.ParseFloat(v, 64)
+		m, err := parseFinite(v)
 		if err != nil || m < 0 || m > maxTransferWalkCeilingMetres {
 			writeError(w, r, s.log, http.StatusBadRequest, codeInvalidParameter,
 				fmt.Sprintf("max_transfer_walk must be metres between 0 and %.0f",
@@ -239,6 +240,44 @@ var (
 //
 // Accepting both is deliberate: the front end sends coordinates, but a human
 // testing by hand, and every example in the docs, wants to say ANDHERI.
+// parseFinite reads a float query parameter and rejects anything that is not a
+// finite number.
+//
+// WHY THIS EXISTS, rather than strconv.ParseFloat at each site: ParseFloat
+// accepts "NaN", and a range check of the shape `v < lo || v > hi` does NOT
+// reject it -- every comparison with NaN is false, so NaN walks through a
+// bounds check that looks airtight. All three float parameters this handler
+// takes were written that way.
+//
+// Infinity was caught, but only by luck: `+Inf > hi` happens to be true. That
+// is an accident of the bound's direction, not a check, and it stops being
+// true the moment somebody writes a bound the other way round.
+//
+// What it cost before this existed:
+//
+//	?max_walk=NaN          -> 200, zero journeys, access_candidates: 0
+//	?from=NaN,NaN          -> 422 "more than 500 m from any walkable street"
+//
+// The first is the worse one. Every `distance <= maxWalk` comparison was
+// false, so the search quietly behaved as though walking were forbidden and
+// the caller was told "no journey found" when the truth was "that is not a
+// number". A wrong answer delivered confidently, which is the failure this
+// project treats as most serious.
+//
+// Note it is the SAME bug as the one that let a GTFS clock parse onto the
+// Invalid sentinel: a bounds check that does not reject the values its type
+// allows but its domain does not.
+func parseFinite(raw string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("%q is not a finite number", raw)
+	}
+	return v, nil
+}
+
 func (s *Server) resolveEndpoint(raw string) (endpoint, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -246,8 +285,8 @@ func (s *Server) resolveEndpoint(raw string) (endpoint, error) {
 	}
 	if strings.Contains(raw, ",") {
 		parts := strings.SplitN(raw, ",", 2)
-		lat, errLat := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-		lon, errLon := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		lat, errLat := parseFinite(parts[0])
+		lon, errLon := parseFinite(parts[1])
 		if errLat != nil || errLon != nil {
 			return endpoint{}, fmt.Errorf("%q is not lat,lng", raw)
 		}

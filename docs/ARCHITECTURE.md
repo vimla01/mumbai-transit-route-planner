@@ -539,6 +539,66 @@ with months left on an invented window *and* built from data the better part
 of a year old. Both are true at once, and only the age says so; without it the
 health check is reassuring and nearly content-free.
 
+## A sentinel nothing stopped the input from reaching
+
+`Seconds` is an `int32` from the start of the service day; `Invalid` is
+`1<<31 - 1`, the maximum, so that "never" loses every `<` comparison without a
+special case. Routing depends on that.
+
+`ParseTime` bounded minutes and seconds but not hours — GTFS needs `25:40:00`,
+so there was no obvious ceiling and none was set. `999999:00:00` wrapped to
+`-694970896`, and `596523:14:07` parsed to exactly `Invalid`: a real time that
+the router would treat as a journey that does not exist. Neither returned an
+error, and `?depart=` passes its value straight to this function, so both were
+reachable over HTTP with a 200.
+
+The bound is now 48 hours, two whole service days, against a real feed whose
+latest call is `25:49:00`. Tests pin both directions: `999999:00:00`,
+`596523:14:07` and `49:00:00` are 400, while `24:00:00` through `48:00:00`
+stay 200 — over-rejecting here would surface as "no journey found" rather than
+as an error.
+
+The general rule this is an instance of: **a type that reserves a value needs
+something at its parsing boundary that stops input from reaching it.** The
+sentinel's definition and the parser were eighty lines apart in one file and
+each was defensible alone.
+
+`FuzzParseTime` states the contract — non-negative, not the sentinel, inside
+the bound, stable across `String()` and back — rather than checking particular
+rows, because the failing value was one nobody would have enumerated. Its seed
+corpus runs under `go test`; the search itself is `make fuzz` and is kept out
+of CI, since a time-boxed random search is not a pass/fail gate.
+
+## A bounds check that admitted NaN
+
+Immediately after the clock bound went in, the same question asked of the
+other parsed inputs found the same hole. `strconv.ParseFloat` accepts `"NaN"`,
+and a check of the shape `v < lo || v > hi` does not reject it, because every
+comparison with NaN is false. All three of the route handler's float
+parameters were written that way.
+
+`?max_walk=NaN` was answered **200 with zero journeys**: every
+`distance <= maxWalk` test was false, so the search behaved as though walking
+were forbidden and reported `access_candidates: 0`. The caller was told "no
+journey found" — a confident wrong answer, which this project treats as worse
+than an error. `?from=NaN,NaN` was less harmful but still misreported, coming
+back as a 422 about walkable streets rather than a 400 about the parameter.
+
+Infinity was rejected, but only because `+Inf > hi` is true. That is a
+property of which direction the bound happens to point, not a check, so it is
+now pinned by its own test.
+
+All four sites — the two coordinates, the two metre limits — go through
+`parseFinite`, and `parsefloat_internal_test.go` parses the package with
+`go/parser` and fails if `strconv.ParseFloat` appears anywhere but inside it.
+Writing that guard is what found the fourth site, in `redact.go`, where
+`splitPair` would have formatted `NaN,NaN` to two decimal places and written
+it to a log as though it were a coarsened position.
+
+The guard is AST-based for the same reason the `RawQuery` one is: `parseFinite`'s
+own comment names `strconv.ParseFloat` while explaining the bug, and a text
+match would trip over the prose.
+
 ## What a log line may say about a caller
 
 A door-to-door query carries the caller's position: `from=19.01234,72.84567`
@@ -788,3 +848,58 @@ the `[hidden] { display: none !important }` guard, the `sr-only` class not
 using `display: none` (which would remove it from the accessibility tree and
 silence every live region), and the referrer policy. Knowing what your test
 environment does *not* simulate is part of knowing what your tests mean.
+
+---
+
+# Packaging — the image
+
+```
+Dockerfile                  two stages: golang:1.24-alpine -> distroless/static
+.dockerignore               data/ and testdata/ never reach the daemon
+testdata/smoke-feed/        three stops, two trips, four walk nodes
+testdata/smoke_check.py     asserts one exact journey against a running server
+```
+
+The feed is **mounted, never baked in**. It is derived from a proprietary
+archive, so an image carrying it could not be published, and one started
+without it exits non-zero rather than serving something invented.
+
+## Testing only the failure path proves less than it looks
+
+The image job originally did two things: build the image, and check that
+running it with no feed exits non-zero. Both are failure paths. An image whose
+binary could load a feed but never plan a journey would pass both and show a
+green badge.
+
+The obvious fix — route a real query — is blocked by the same licensing rule
+that keeps the feed out of the image: `data/gtfs` is gitignored, so a runner
+has never seen it.
+
+So the repository owns a feed of its own. `testdata/smoke-feed` is three stops
+3 km apart on one route, two trips, and a four-node walk graph, written as
+plain GTFS files rather than generated. `internal/feedtest` already builds
+synthetic feeds, but its `Write` takes a `*testing.T`, so it cannot be reached
+from a container; and a static fixture has a property a generated one does not
+— the expected answer is *readable*, straight off `stop_times.txt`.
+
+## The assertion is an exact journey, not a shape
+
+`smoke_check.py` asserts a walk of 120 m to S1, a ride on trip `T1` of route
+`R1`, and arrival at **09:20:00**. Not `count > 0`, and not HTTP 200: a smoke
+test that only checks the shape of the reply passes when the router returns
+the *wrong* journey, which is the failure most worth catching. A key the reply
+does not carry is a mismatch, not something to skip — the same rule the
+benchmark fingerprint and `tools/check_docs.py` follow, each having been
+written after a checker that reported success while checking nothing.
+
+Two details were settled by running it rather than reasoning about it. The
+fixture's first draft put the stops 1 km apart; the router correctly walked
+the whole 2.1 km and never boarded a train, so the test would have exercised
+the walk graph and nothing else. Widening to 3 km makes the ride the only
+sensible answer. And the fixture declares **no `feed_start_date`** — a dated
+one would eventually expire and the smoke test would begin failing for a
+reason that has nothing to do with the image.
+
+Mutation confirms it bites: moving `T1`'s arrival at S3 by seven minutes fails
+with `arrive is '09:27:00', expected '09:20:00'`, and three other mutants were
+caught the same way.

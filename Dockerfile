@@ -15,6 +15,16 @@
 # ---- build ----
 # Pinned to the minor version in router/go.mod. Alpine because the build needs
 # nothing but the toolchain; the result is static anyway.
+#
+# Nothing asserts that this tag and go.mod agree, and nothing needs to: the
+# official golang images set GOTOOLCHAIN=local, so a tag that has fallen behind
+# go.mod fails the build outright --
+#   go: go.mod requires go >= 1.25 (running go 1.24.13; GOTOOLCHAIN=local)
+# -- rather than quietly downloading the newer toolchain and building the image
+# with something other than the pin. CI builds this image on every push, so the
+# drift that matters cannot go unnoticed. (A tag ahead of go.mod does build, and
+# is harmless: Go is backward compatible, and the engine job still tests against
+# the version go.mod names.)
 FROM golang:1.24-alpine AS build
 
 WORKDIR /src

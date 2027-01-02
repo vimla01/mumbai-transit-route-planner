@@ -702,6 +702,82 @@ query returns the same answer with the same work counters as it does on the
 host: 2 + 4 candidate stations, 8 A\* searches, 4,589 walk nodes settled, 604
 routes scanned.
 
+## A clock that could read past the end of its own type
+
+GTFS times deliberately exceed 24 hours: a train leaving at 23:50 and arriving
+at 01:40 the next morning is written `25:40:00`. So the hour field cannot be
+bounded at 24 — and it was not bounded at all. `Seconds` is an `int32`, which
+means a big enough hour wrapped round **without an error**:
+
+| input | parsed to | |
+|---|---|---|
+| `999999:00:00` | `-694970896` | a negative time of day |
+| `596523:14:07` | `2147483647` | exactly `Invalid`, the "unreachable" sentinel |
+
+The second is the worse one. `Invalid` is what the router uses to mean *no such
+journey*, and it is deliberately the maximum `int32` so that every real time
+beats it under `<`. A parsed time landing on it makes a train that exists
+indistinguishable from one that does not.
+
+Both were reachable from a URL. `?depart=999999:00:00` returned **200** with
+`"depart":"-193047:-28:-16"` and a journey lasting 695,004,496 seconds; the
+sentinel collision came back as `"depart":"--:--:--"`. They now return 400,
+while `25:40:00` — and `48:00:00`, the new bound — still return 200. The bound
+is two whole service days; Mumbai's real feed runs to `25:49:00`.
+
+**A fuzz target is what should have found this**, so there is one now. It
+asserts properties rather than outputs: a time that parsed is non-negative, is
+not the sentinel, is within the documented bound, and survives a render-and-
+reparse round trip — which is exactly what `?depart=` does to it.
+
+```bash
+make fuzz                # 60s campaign, or FUZZTIME=5m
+```
+
+1.5M executions found nothing further. The seed corpus keeps both bad inputs,
+so `go test` alone catches a regression without fuzzing anything; removing the
+bound makes four seeds fail by name. Fuzzing is deliberately **not** in `make
+ci` — a time-boxed random search is not a pass/fail gate, and a flaky gate gets
+ignored.
+
+## The same hole, one type over
+
+Finding the clock bug suggested a question: where else does a bounds check
+decide whether untrusted input is acceptable? The handler takes three floats —
+`from`/`to` coordinates, `max_walk`, `max_transfer_walk` — and all three were
+written the same way:
+
+```go
+lat, err := strconv.ParseFloat(v, 64)
+if lat < -90 || lat > 90 { ... reject ... }
+```
+
+`ParseFloat` accepts `"NaN"`, and **every comparison with NaN is false**, so
+that check admits it. All three did.
+
+| request | before | after |
+|---|---|---|
+| `?max_walk=NaN` | **200**, zero journeys | 400 |
+| `?max_transfer_walk=NaN` | **200** | 400 |
+| `?from=NaN,NaN` | 422 "more than 500 m from any walkable street" | 400 |
+
+`max_walk=NaN` is the one that mattered. Every `distance <= maxWalk`
+comparison was false, so the search quietly behaved as though walking were
+forbidden — `access_candidates: 0` — and the caller was told **"no journey
+found"** when the truth was "that is not a number". The same door-to-door
+query with a real `max_walk` returns a journey.
+
+Infinity *was* rejected, but only by luck: `+Inf > 90` happens to be true.
+That is an accident of which way the bound points, not a check, and it is now
+pinned by a test so a bound written the other way round cannot reopen it.
+
+All four sites now go through one `parseFinite` helper, and an AST-based test
+insists `strconv.ParseFloat` appears nowhere else in the package — the same
+guard style used to keep raw query strings out of the logs. Writing that guard
+found a **fourth** site I had missed, in the log-redaction code, which would
+otherwise have written a confident `NaN,NaN` into a log line as though it were
+a coarsened position.
+
 ## Continuous integration
 
 Four jobs on every push: the Go engine (gofmt, vet, `go mod tidy -diff`,
@@ -713,7 +789,7 @@ licensing reasons, so a runner starts with no feed — and **sixteen tests skip,
 including the RAPTOR vs TD-Dijkstra oracle**, while `go test ./...` still
 prints `ok` for every package. A badge like that is worse than none.
 
-Two things make it honest:
+Three things make it honest:
 
 - The oracle also runs over a **network generated in code** — 60 stops, 2,184
   trips, 24 RAPTOR routes, with express patterns that overtake the stopping
@@ -726,6 +802,21 @@ Two things make it honest:
 - Every test that skipped for want of the feed is **listed in the job
   summary**, and `LOKAL_REQUIRE_REAL_FEED=1` turns those skips into failures
   for a local `make test-strict`.
+- The Docker job proves the image **serves**, not just that it builds. It used
+  to do two things: build the image, and check it exits non-zero with no feed.
+  Both are failure paths — an image whose binary loaded a feed but could never
+  plan a journey would have passed them. It now also mounts
+  `testdata/smoke-feed`, three stops and two trips the repository owns, and
+  asserts an *exact* journey: walk 120 m to S1, ride trip `T1` on route `R1`,
+  arrive **09:20:00**. Those values are readable straight off the fixture's
+  `stop_times.txt`, which is the point — a smoke test that only checks
+  `count > 0` passes when the router returns the wrong answer, which is the
+  failure most worth catching. Run it locally with `make docker-smoke`.
+
+Mutating the fixture confirms the check bites: moving `T1`'s arrival at S3 by
+seven minutes fails with `arrive is '09:27:00', expected '09:20:00'`, and
+stopping the container turns a traceback into
+`could not reach the server: [Errno 111] Connection refused`.
 
 CI deliberately runs **no benchmarks**. A shared runner's timings would be
 noise, and `docs/BENCHMARKS.md` only ever comes from `make bench` on a known

@@ -194,6 +194,17 @@ skips: ## List the tests that skip when the feed has not been built
 	@cd $(ROUTER) && $(GO) test ./... -count=1 -v 2>/dev/null \
 	  | grep -E '^[[:space:]]*--- SKIP' | sed 's/^ *--- SKIP: //' | sort -u
 
+.PHONY: fuzz
+fuzz: ## Fuzz the GTFS clock parser (FUZZTIME=60s by default)
+	@# The seed corpus runs as ordinary unit tests under `make test`, so the
+	@# known-bad inputs are always checked. This target is the search for the
+	@# ones nobody has thought of yet, and is deliberately NOT in `make ci`:
+	@# a time-boxed random search is not a pass/fail gate, and a flaky gate
+	@# gets ignored. A crasher it finds is written to
+	@# router/internal/gtfs/testdata/fuzz/ and should be committed.
+	cd $(ROUTER) && $(GO) test ./internal/gtfs/ -run=NONE \
+	  -fuzz=FuzzParseTime -fuzztime=$(or $(FUZZTIME),60s)
+
 .PHONY: oracle
 oracle: ## Run only the RAPTOR vs TD-Dijkstra correctness oracle, verbosely
 	cd $(ROUTER) && $(GO) test ./internal/oracle/ -count=1 -v
@@ -207,6 +218,38 @@ docker-run: docker ## Run the image with data/gtfs mounted read-only on :8080
 	docker run --rm -p $(or $(PORT),8080):8080 \
 	  -v "$(CURDIR)/data/gtfs:/feed:ro" lokal:latest \
 	  -serve -feed /feed -addr :8080 -cors "$(CORS)"
+
+.PHONY: docker-smoke
+docker-smoke: ## Prove the image SERVES: run it against testdata/smoke-feed and check a journey
+	@# `make docker` proves the image builds, and CI proves it exits non-zero
+	@# with no feed. Neither proves it can plan a journey. This does.
+	@#
+	@# WHY a fixture feed rather than data/gtfs: data/gtfs is built from a
+	@# proprietary archive and is gitignored, so CI has never seen it and never
+	@# will. testdata/smoke-feed is three stops the repository owns, small
+	@# enough that the expected answer is checkable by hand against
+	@# stop_times.txt -- which is the point: the checker asserts exact times,
+	@# not merely that something came back.
+	docker build -t lokal:smoke .
+	@# Clear a container left behind by an interrupted run. `|| true` rather
+	@# than make's `-` prefix, which prints "Error 1 (ignored)" on the normal
+	@# path where there is nothing to stop.
+	@docker stop lokal-smoke >/dev/null 2>&1 || true
+	docker run --rm -d --name lokal-smoke -p $(or $(PORT),8088):8080 \
+	  -v "$(CURDIR)/testdata/smoke-feed:/feed:ro" lokal:smoke
+	@# Poll rather than sleep for a fixed time: start-up is fast on this feed,
+	@# but a fixed sleep either wastes it or flakes on a loaded CI runner.
+	@for i in $$(seq 1 30); do \
+	  curl -sf localhost:$(or $(PORT),8088)/health >/dev/null && break; \
+	  sleep 1; \
+	done
+	@# Print the container's logs either way -- they are the first thing to
+	@# read when the check fails -- then stop it, then report the real status.
+	@$(PYTHON) -I testdata/smoke_check.py http://localhost:$(or $(PORT),8088); \
+	  status=$$?; \
+	  docker logs lokal-smoke; \
+	  docker stop lokal-smoke >/dev/null; \
+	  exit $$status
 
 .PHONY: router-build
 router-build: ## Build the query CLI into router/bin/lokal

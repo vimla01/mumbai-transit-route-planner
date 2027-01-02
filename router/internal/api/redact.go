@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -147,8 +146,12 @@ func splitPair(v string) (float64, float64, bool) {
 	if !found {
 		return 0, 0, false
 	}
-	lat, errLat := strconv.ParseFloat(strings.TrimSpace(a), 64)
-	lon, errLon := strconv.ParseFloat(strings.TrimSpace(b), 64)
+	// parseFinite, not strconv.ParseFloat: "NaN,NaN" is not a coordinate
+	// pair, and formatting it to two decimal places would put a confident
+	// "NaN,NaN" in the log as though it were a coarsened position. Refusing
+	// it here sends the value down redactValue's fallback path instead.
+	lat, errLat := parseFinite(a)
+	lon, errLon := parseFinite(b)
 	if errLat != nil || errLon != nil {
 		return 0, 0, false
 	}
