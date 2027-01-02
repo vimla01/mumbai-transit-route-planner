@@ -94,6 +94,10 @@ web-build: ## Type-check and build the frontend into web/dist
 bench: ## Measure the engine and write docs/BENCHMARKS.md
 	cd $(ROUTER) && $(GO) run ./bench -feed ../data/gtfs -n $(or $(N),1000) -out ../docs/BENCHMARKS.md
 
+.PHONY: docs-check
+docs-check: ## Fail if README.md's quoted numbers have drifted from their sources
+	$(PYTHON) tools/check_docs.py $(or $(WEB_TESTS),)
+
 .PHONY: bench-check
 bench-check: ## Fail if docs/BENCHMARKS.md is stale (checks reproducible counters only)
 	cd $(ROUTER) && $(GO) run ./bench -feed ../data/gtfs -n $(or $(N),1000) -check ../docs/BENCHMARKS.md
@@ -157,6 +161,7 @@ test: test-pipeline test-router test-web ## Run every test suite
 .PHONY: test-pipeline
 test-pipeline: ## Run the pipeline test suite (offline)
 	$(PYTHON) -m unittest discover -s pipeline/tests -t .
+	$(PYTHON) -m unittest discover -s tools/tests -t .
 
 .PHONY: test-router
 test-router: ## Run the Go engine tests, including the correctness oracle
@@ -169,6 +174,7 @@ test-web: ## Run the frontend unit tests (formatting, colours, API client, servi
 .PHONY: test-strict
 test-strict: ## Like `test`, but a missing feed FAILS instead of skipping
 	$(PYTHON) -m unittest discover -s pipeline/tests -t .
+	$(PYTHON) -m unittest discover -s tools/tests -t .
 	cd $(ROUTER) && LOKAL_REQUIRE_REAL_FEED=1 $(GO) test ./... -count=1
 
 .PHONY: ci
@@ -179,6 +185,7 @@ ci: ## Run locally what .github/workflows/ci.yml runs (no data needed)
 	cd $(ROUTER) && $(GO) test -race -count=1 \
 	  ./internal/api/ ./internal/plan/ ./internal/walk/ ./internal/spatial/
 	$(PYTHON) -m unittest discover -s pipeline/tests -t .
+	$(PYTHON) -m unittest discover -s tools/tests -t .
 	cd web && npm run build
 	cd web && npm test
 

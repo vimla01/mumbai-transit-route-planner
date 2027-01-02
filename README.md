@@ -759,6 +759,28 @@ counter in it matched the report taken at load 0.51.
 It needs the feed, so CI cannot run it; it is a local gate before committing a
 benchmark change. The parsing and comparison are unit-tested and run in CI.
 
+`make docs-check` closes the other half of the same gap. This README *copies*
+figures that live in `docs/BENCHMARKS.md` — latency percentiles, the walking
+network's size, the station count — because nobody reads a benchmark report to
+find out what a project is. A copied number has no link back to its source and
+goes stale in silence: during one session the latency table here kept figures
+from a superseded run for a full round of changes, and the frontend test count
+was written wrong twice. Each time the text was confident and wrong, which is
+worse than vague and right.
+
+So every figure this file copies is parsed back out of both files and compared,
+rounding the same way the prose does. Pass the suite size to check it too:
+
+```bash
+make docs-check                 # compares README against docs/BENCHMARKS.md
+make docs-check WEB_TESTS=168   # also checks the quoted frontend test count
+```
+
+**A claim whose source is missing is a failure, not a pass.** The first version
+skipped those and so reported success having checked almost nothing — the same
+way a guard rots when its target is renamed. It now says which figure it could
+not verify and why.
+
 "On a known machine" used to mean "trust me". It no longer does: the report
 records the load average at the start and end of the run, so a reader can see
 what the numbers were measured against instead of taking my word for it.

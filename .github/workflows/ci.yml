@@ -123,6 +123,12 @@ jobs:
       - name: Tests
         run: python3 -m unittest discover -s pipeline/tests -t .
 
+      - name: Doc-checker tests
+        # The checker itself needs no data: it compares README.md against
+        # docs/BENCHMARKS.md. Running the full check needs a benchmark report
+        # from a known machine, so only its rules are verified here.
+        run: python3 -m unittest discover -s tools/tests -t .
+
   web:
     name: Frontend
     runs-on: ubuntu-latest

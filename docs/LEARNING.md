@@ -4070,3 +4070,32 @@ new counter appears that the committed report has never seen, which the diff
 reports by name. It would also catch a feed rebuild changing trip counts, and
 any algorithm change that altered work done per query while leaving answers
 correct.
+
+## The same bug, one level up: a checker that checked nothing
+
+`tools/check_docs.py` compares the figures this README copies against the
+files they came from. Writing it reproduced, immediately, the exact failure
+it was built to prevent.
+
+The first version skipped any claim whose source it could not find. Run
+against the real repository it printed **"README.md agrees with its sources"**
+and exited 0 — while verifying almost nothing, because the benchmark report
+had no counters section yet and every walk-graph assertion silently did
+nothing at all.
+
+That is the same rot as a guard that passes when its target is renamed, and
+the same rot the fingerprint parser was already written to avoid (*"a report
+with no section is an error, not an empty result"*). Knowing the rule did not
+stop me writing it the wrong way in a different file twenty minutes later,
+which is the more useful lesson: **"absent" and "agrees" must never be the
+same branch**, and the only reliable way to find out which one you wrote is to
+run the check against something it should fail on.
+
+It now reports the claim it could not verify, names the missing counter, and
+says how to produce it. Four claims currently come back that way, all pointing
+at the one outstanding action: `make bench` on a quiet machine.
+
+**Why check a README at all?** Because the alternative is to stop quoting
+numbers in it, and a README with no numbers is worse. The duplication earns
+its place; it just needs a link back to the source that a human will not
+forget to follow.
