@@ -18,8 +18,8 @@ data and queries described here; nothing is quoted from a paper.
 | GTFS routes | 12 |
 | RAPTOR routes | 387 |
 | Footpaths | 362 |
-| Measured | 2026-12-31 02:07 IST |
-| Load average (1 / 5 / 15 min) | 0.51 / 0.95 / 0.75 |
+| Measured | 2027-01-03 00:16 IST |
+| Load average (1 / 5 / 15 min) | 1.82 / 1.06 / 1.03 |
 
 ## RAPTOR vs time-dependent Dijkstra
 
@@ -27,12 +27,12 @@ data and queries described here; nothing is quoted from a paper.
 
 | | RAPTOR | TD-Dijkstra | ratio |
 |---|---|---|---|
-| median | 126.8 us | 176.1 us | 1.39x |
-| p95 | 196.6 us | 439.3 us | 2.23x |
-| p99 | 230.1 us | 499.7 us | 2.17x |
-| mean | 120.9 us | 203.2 us | 1.68x |
-| min | 3.2 us | 37.6 us | |
-| max | 381.6 us | 541.0 us | |
+| median | 141.5 us | 196.5 us | 1.39x |
+| p95 | 227.0 us | 492.2 us | 2.17x |
+| p99 | 288.5 us | 579.4 us | 2.01x |
+| mean | 135.9 us | 225.8 us | 1.66x |
+| min | 3.2 us | 38.1 us | |
+| max | 498.5 us | 808.0 us | |
 
 Work done per query:
 
@@ -53,22 +53,25 @@ compare two implementations of one answer.
 
 | | closure | Dijkstra | ratio |
 |---|---|---|---|
-| median | 125.0 us | 132.8 us | 1.06x |
-| p99 | 222.9 us | 239.9 us | 1.08x |
+| median | 138.7 us | 146.9 us | 1.06x |
+| p99 | 261.2 us | 271.5 us | 1.04x |
 
 Each cell is the median across 5 repetitions. The spread across those
 repetitions is the part worth reading:
 
 | ratio | lowest | median | highest |
 |---|---|---|---|
-| median latency | 1.04x | 1.06x | 1.06x |
-| p99 latency | 1.00x | 1.06x | 1.09x |
+| median latency | 1.04x | 1.05x | 1.13x |
+| p99 latency | 1.00x | 1.04x | 1.51x |
 
-The median ratio stays inside a 0.02x band across repetitions, so the
+The median ratio stays inside a 0.09x band across repetitions, so the
 few percent it reports is a real cost and not drift.
 
-The p99 ratio is also stable here (a 0.09x band), which is unusual at
-this sample size -- treat it as a quiet machine rather than a result.
+The p99 ratio is not stable: it swings from 1.00x to 1.51x on the same
+code and the same queries, so **this benchmark cannot resolve a tail
+difference**. At 1000 queries the p99 is a single query, and one query is
+where a scheduler hiccup lands. Quoting a p99 ratio here would be
+quoting noise.
 
 | | closure | Dijkstra |
 |---|---|---|
@@ -82,9 +85,9 @@ a component of n stops needs n(n-1) entries.
 
 | | ns/op | B/op | allocs/op |
 |---|---|---|---|
-| RAPTOR (pooled searcher) | 114479 | 817 | 9 |
-| RAPTOR (fresh searcher per query) | 216765 | 60747 | 58 |
-| TD-Dijkstra (pooled searcher) | 192464 | 6 | 0 |
+| RAPTOR (pooled searcher) | 131924 | 817 | 9 |
+| RAPTOR (fresh searcher per query) | 240890 | 60750 | 58 |
+| TD-Dijkstra (pooled searcher) | 219539 | 8 | 0 |
 
 The pooled and fresh RAPTOR rows are why `plan.Planner` keeps searchers in
 a `sync.Pool`: reusing one turns 58 allocations per query into 9.
@@ -102,9 +105,9 @@ algorithms rather than two libraries' calling conventions.
 
 | | A* | Dijkstra | ratio |
 |---|---|---|---|
-| median | 365.0 us | 1267.6 us | 3.47x |
-| p95 | 1670.0 us | 2770.3 us | 1.66x |
-| mean | 620.9 us | 1356.3 us | 2.18x |
+| median | 487.9 us | 1410.5 us | 2.89x |
+| p95 | 2109.6 us | 3098.3 us | 1.47x |
+| mean | 772.4 us | 1509.5 us | 1.95x |
 | nodes settled | 5668 | 16636 | 2.94x |
 
 **Distances identical on 72 of 72 connected pairs.** A* is only correct while its heuristic never over-estimates, so this
@@ -120,10 +123,10 @@ agreement is the evidence for that, not an assumption.
 
 | | |
 |---|---|
-| median | 869.5 us |
-| p95 | 3615.7 us |
-| p99 | 4103.7 us |
-| max | 4194.4 us |
+| median | 1184.5 us |
+| p95 | 4686.3 us |
+| p99 | 5172.3 us |
+| max | 5339.3 us |
 | walk nodes settled per plan | 3283 |
 | RAPTOR routes scanned per plan | 740 |
 
@@ -132,11 +135,53 @@ costs more than a bare stop-to-stop query -- that is the price of
 starting from an address rather than a platform.
 
 
+## Reproducible counters
+
+These depend on the algorithm, the feed and the seed -- not on the
+machine -- so they are identical on any run and on any laptop. Every
+other number above moves with the hardware. `make bench-check`
+regenerates the report and fails if any of these changed, which is how
+this file is stopped from going stale against its own generator.
+
+| counter | value |
+|---|---|
+| feed version | 20260417 |
+| stops | 191 |
+| trips | 3954 |
+| stop times | 71110 |
+| GTFS routes | 12 |
+| RAPTOR routes | 387 |
+| footpaths | 362 |
+| RAPTOR rounds per query | 3.9 |
+| RAPTOR routes scanned per query | 728 |
+| RAPTOR stops visited per query | 8341 |
+| TD-Dijkstra nodes settled per query | 1054 |
+| TD-Dijkstra edges relaxed per query | 4842 |
+| queries where the two agree | 1000 of 1000 |
+| closure footpath entries | 362 |
+| direct footpath entries | 152 |
+| footpath edges relaxed, closure | 255 |
+| footpath edges relaxed, Dijkstra | 150 |
+| allocs/op, RAPTOR pooled | 9 |
+| allocs/op, RAPTOR fresh | 58 |
+| allocs/op, TD-Dijkstra pooled | 0 |
+| walk graph nodes | 71855 |
+| walk graph directed edges | 190548 |
+| walk pairs connected | 72 of 256 |
+| A* nodes settled per query | 5668 |
+| Dijkstra nodes settled per query | 16636 |
+| walk pairs with identical distance | 72 of 72 |
+| door-to-door plans returned | 90 of 92 |
+| stations the walk graph reaches | 191 of 191 |
+| walk nodes settled per plan | 3283 |
+| RAPTOR routes scanned per plan | 740 |
+
+
 ---
 
 Re-run with `make bench`. Numbers move with the machine; the ratios between algorithms are the point.
 
-Load average was 0.51 / 0.95 / 0.75 when the run started and 0.55 / 0.95 / 0.75 when it finished.
+Load average was 1.82 / 1.06 / 1.03 when the run started and 1.92 / 1.10 / 1.04 when it finished.
 The whole run takes a few seconds, which is short against a 1-minute
 decaying average, so these two being close is the expected result -- it
 says nothing else grabbed the machine midway. A large jump would mean the

@@ -220,8 +220,8 @@ machine specs and 1,000 seeded queries:
 
 | | RAPTOR | TD-Dijkstra |
 |---|---|---|
-| median | 127 us | 176 us |
-| p95 | 197 us | 439 us |
+| median | 142 us | 196 us |
+| p95 | 227 us | 492 us |
 | allocs/op | 9 | 0 |
 | agreement | 100.0% (1000 of 1000) | |
 
@@ -240,7 +240,7 @@ That is now fixed rather than merely explained. Profiling under load
 (`make profile`) showed the same heuristic burning 27% of all server CPU, so
 it was replaced by a chord distance over precomputed Cartesian coordinates —
 no trigonometry in the search at all. A\* now wins at **every** percentile —
-the p95 ratio went 0.79x → 1.03x on the graph it was measured on, and is 1.66x
+the p95 ratio went 0.79x → 1.03x on the graph it was measured on, and is 1.47x
 on today's larger one — while settling exactly as many nodes. See
 [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md).
 
@@ -777,6 +777,49 @@ guard style used to keep raw query strings out of the logs. Writing that guard
 found a **fourth** site I had missed, in the log-redaction code, which would
 otherwise have written a confident `NaN,NaN` into a log line as though it were
 a coarsened position.
+
+## The same hole again, this time in the data files
+
+Having fixed the query parameters, the obvious next question was whether the
+*feed loader* had the same shape. It did, in three places — and one of them
+was worse than anything the API could do.
+
+`walk_edges.txt` had a single guard on edge length:
+
+```go
+if m < 0 { return error }
+```
+
+A `NaN` passes it. It also passes `checkEdgeLengths`, the consistency check
+written specifically to catch a bad export, because `NaN < greatCircle` is
+false too. So one malformed number produced this:
+
+```
+$ curl .../health
+{"status":"ok", ... "walk_nodes":4,"walk_edges":6, ...}
+
+$ curl '.../route?from=18.9990,72.8000&to=S3&depart=08:50'
+{"count":0,"journeys":[],"stats":{"access_candidates":0, ...}}
+```
+
+The engine started, **reported itself healthy**, and returned an empty result
+for a journey it had answered a moment earlier — because NaN poisoned the
+distances, so no node ever compared as nearer. No error, no warning, no
+non-zero exit. For a project whose first rule is *missing data must fail
+loudly*, that is the worst possible failure mode.
+
+Stop and node coordinates had no range check at all, so a latitude of 500
+loaded fine and placed a station nowhere.
+
+All four sites now go through `gtfs.ParseFinite` / `gtfs.ParseCoord`:
+
+```
+walk_edges.txt:2: bad metres: "NaN" is not a number
+stops.txt: stop S1 has bad stop_lat: "NaN" is not a number
+stops.txt: stop S1 has bad stop_lat: "500.0" is outside -90..90
+```
+
+File, line, value, and exit 1.
 
 ## Continuous integration
 
