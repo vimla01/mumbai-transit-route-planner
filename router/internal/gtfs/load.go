@@ -136,11 +136,11 @@ func Load(dir string, log *slog.Logger) (*Feed, Stats, error) {
 		if id == "" {
 			continue
 		}
-		lat, err := strconv.ParseFloat(stops.get(row, "stop_lat"), 64)
+		lat, err := ParseCoord(stops.get(row, "stop_lat"), 90)
 		if err != nil {
 			return nil, st, fmt.Errorf("stops.txt: stop %s has bad stop_lat: %w", id, err)
 		}
-		lon, err := strconv.ParseFloat(stops.get(row, "stop_lon"), 64)
+		lon, err := ParseCoord(stops.get(row, "stop_lon"), 180)
 		if err != nil {
 			return nil, st, fmt.Errorf("stops.txt: stop %s has bad stop_lon: %w", id, err)
 		}

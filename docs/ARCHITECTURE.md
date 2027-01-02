@@ -599,6 +599,31 @@ The guard is AST-based for the same reason the `RawQuery` one is: `parseFinite`'
 own comment names `strconv.ParseFloat` while explaining the bug, and a text
 match would trip over the prose.
 
+## The loader had the same hole, and it was worse
+
+Asking the same question of the feed loader found three more sites, and one of
+them defeated a check written for exactly this purpose.
+
+`walk_edges.txt` guarded edge length with `if m < 0`. A NaN passes that, and
+passes `checkEdgeLengths` too, since `NaN < greatCircle` is false. The engine
+then loaded, answered `"status":"ok"` on /health, and returned
+`count: 0, access_candidates: 0` for a door-to-door query it had answered
+correctly a moment before: NaN had poisoned every distance, so no node ever
+compared as nearer. Nothing logged, nothing exited non-zero.
+
+`stops.txt` and `walk_nodes.txt` coordinates had no range check at all, so a
+latitude of 500 loaded and put a station nowhere real — visible only much
+later as a stop nothing is ever near.
+
+`gtfs.ParseFinite` and `gtfs.ParseCoord` now sit at all four boundaries.
+`walk` already imported `gtfs`, so one helper serves both packages; the `api`
+package keeps its own, deliberately, because its job is to return 400 to a
+caller while this one's is to refuse to load a file.
+
+The ordering inside `ParseCoord` is the load-bearing part: finiteness is
+checked *before* the bound, because a bound alone never rejects NaN. There is
+a test named for that ordering, so reversing it fails by name.
+
 ## What a log line may say about a caller
 
 A door-to-door query carries the caller's position: `from=19.01234,72.84567`

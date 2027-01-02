@@ -4329,3 +4329,82 @@ bug. They are cheap, and they do not only look forward.
   call site fails it with a file and line, and independently fails the
   behavioural test `TestParameterErrors/NaN_max_walk`. Two different tests,
   one from the inside and one from the outside.
+
+## When the check written to catch bad data is defeated by the bad data
+
+Having fixed NaN in the query parameters, I asked whether the feed loader had
+the same shape. It did, three times. One of them is the most instructive bug
+in this project so far.
+
+`walk_edges.txt` holds the street graph's edge lengths. Two things guard it:
+
+```go
+if m < 0 { return fmt.Errorf("negative edge length") }
+```
+
+and `checkEdgeLengths`, a function that exists for one reason — to verify that
+every edge is at least as long as the straight line between its endpoints,
+which is the precondition A\*'s heuristic depends on. Its comment says it
+"found exactly that in a real export".
+
+**A NaN defeats both.** `NaN < 0` is false, and `NaN < greatCircle` is false.
+The purpose-built validator waved through the one value it could not handle.
+
+### What it looked like from outside
+
+```
+/health  ->  {"status":"ok", "walk_nodes":4, "walk_edges":6, ...}
+/route   ->  {"count":0,"journeys":[],"stats":{"access_candidates":0,...}}
+```
+
+The same query had returned a walk-and-ride journey a minute earlier. One
+malformed number in one data file removed the engine's ability to route, and
+every signal the system offers said it was fine.
+
+That is the shape of failure this project treats as most serious, and it is
+worth naming precisely: **not a crash, not an error, but a confident empty
+answer from a component reporting itself healthy.**
+
+### Why a validator can be defeated by what it validates
+
+`checkEdgeLengths` is careful code. It reasons about the triangle inequality,
+it uses the exact great-circle distance because that is the stricter test, and
+it explains why. None of that helps, because its conclusion is drawn from a
+comparison, and the input it most needed to reject is the one value for which
+every comparison is false.
+
+The general form: **a validator expressed as `reject if (comparison)` has a
+blind spot exactly where comparison is undefined.** Checking for the blind
+spot cannot be done from inside the comparison; it has to happen earlier, at
+the point where text becomes a number.
+
+So the fix is not a better check — it is a check in a different place.
+`gtfs.ParseFinite` rejects NaN and the infinities at the parsing boundary,
+before anything compares them, and `ParseCoord` layers the range test on top
+*in that order*. A test is named
+`TestParseCoordRejectsNaNBeforeComparingIt` so that swapping the two fails by
+name rather than quietly.
+
+### The coordinates had no check at all
+
+A smaller find alongside it: `stops.txt` and `walk_nodes.txt` latitudes and
+longitudes were parsed and used, with no range test. A latitude of 500 loads
+happily. It does not crash; it puts a station nowhere, and surfaces weeks
+later as "why is nothing ever near this stop". Bounded now, inclusive at the
+poles and the antimeridian because those are real places.
+
+### Likely interview questions
+
+- *You already had a validator for edge lengths. Why did it miss this?* —
+  Because it is a comparison, and every ordered comparison with NaN is false.
+  The input it most needed to reject was invisible to the mechanism it used.
+- *Why fix it at parse time instead of improving the check?* — Any number of
+  comparisons downstream share the blind spot. There is exactly one place
+  where the string becomes a float, so that is the only place a fix is
+  complete.
+- *Why does `api` keep its own copy of the helper?* — Different jobs. One
+  returns 400 to a caller; the other refuses to start. Sharing them would
+  force one of those behaviours on the other.
+- *How did you know the failure was silent rather than loud?* — I injected a
+  NaN into the fixture feed and watched `/health` say `ok` while the query
+  returned an empty list. Reading the code suggested it; running it proved it.

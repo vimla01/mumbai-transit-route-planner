@@ -195,11 +195,11 @@ func readNodes(path string) ([]float64, []float64, error) {
 			return nil, nil, fmt.Errorf("%s:%d: node ids must be 0..n-1 in order, got %d at position %d",
 				path, line, id, len(lat))
 		}
-		y, err := strconv.ParseFloat(rec[1], 64)
+		y, err := gtfs.ParseCoord(rec[1], 90)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s:%d: bad lat: %w", path, line, err)
 		}
-		x, err := strconv.ParseFloat(rec[2], 64)
+		x, err := gtfs.ParseCoord(rec[2], 180)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s:%d: bad lon: %w", path, line, err)
 		}
@@ -248,7 +248,10 @@ func readEdges(path string, numNodes int) ([]int32, []int32, []float32, error) {
 			return nil, nil, nil, fmt.Errorf("%s:%d: edge %d->%d is outside 0..%d",
 				path, line, a, b, numNodes-1)
 		}
-		m, err := strconv.ParseFloat(rec[2], 64)
+		// ParseFinite, not strconv.ParseFloat: a NaN here passed both the
+		// `m < 0` guard below and checkEdgeLengths, and silently poisoned
+		// every distance computed through this edge.
+		m, err := gtfs.ParseFinite(rec[2])
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%s:%d: bad metres: %w", path, line, err)
 		}

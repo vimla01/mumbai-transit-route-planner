@@ -67,6 +67,50 @@ func TestLoadRejectsNegativeLength(t *testing.T) {
 	}
 }
 
+// TestLoadRejectsNonFiniteLength is the sibling of the negative-length test
+// above, and the reason it exists is that `m < 0` does not catch NaN: every
+// ordered comparison with NaN is false. Nor did checkEdgeLengths catch it,
+// for the same reason -- `NaN < greatCircle` is false too, so the one check
+// written specifically to find a bad export waved it through.
+//
+// Before ParseFinite, a single NaN here let the engine start, report
+// "status":"ok" on /health, and answer a door-to-door query with 200 and an
+// empty journey list, because NaN poisoned every distance and no node ever
+// compared as nearer.
+func TestLoadRejectsNonFiniteLength(t *testing.T) {
+	for _, bad := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf"} {
+		t.Run(bad, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, dir, "walk_nodes.txt", "node_id,lat,lon\n0,19.0,72.8\n1,19.001,72.8\n")
+			writeFile(t, dir, "walk_edges.txt", "from_node,to_node,metres\n0,1,"+bad+"\n")
+			if _, err := walk.Load(dir); err == nil {
+				t.Fatalf("edge length %q must be rejected: it passes both `m < 0` "+
+					"and checkEdgeLengths, then silently poisons every distance", bad)
+			}
+		})
+	}
+}
+
+// TestLoadRejectsUnusableNodeCoordinates covers the other half: a node whose
+// position is not a real place. NaN spreads into the spatial index and the
+// Cartesian cache; a latitude of 500 is simply nowhere, and would show up far
+// later as a station that nothing is ever near.
+func TestLoadRejectsUnusableNodeCoordinates(t *testing.T) {
+	for _, nodes := range []string{
+		"node_id,lat,lon\n0,NaN,72.8\n1,19.001,72.8\n",
+		"node_id,lat,lon\n0,19.0,NaN\n1,19.001,72.8\n",
+		"node_id,lat,lon\n0,500.0,72.8\n1,19.001,72.8\n",
+		"node_id,lat,lon\n0,19.0,-400.0\n1,19.001,72.8\n",
+	} {
+		dir := t.TempDir()
+		writeFile(t, dir, "walk_nodes.txt", nodes)
+		writeFile(t, dir, "walk_edges.txt", "from_node,to_node,metres\n0,1,200\n")
+		if _, err := walk.Load(dir); err == nil {
+			t.Errorf("expected these nodes to be rejected:\n%s", nodes)
+		}
+	}
+}
+
 func TestLoadRejectsEdgeShorterThanItsStraightLine(t *testing.T) {
 	// Such an edge is geometrically impossible and makes the A* heuristic
 	// inadmissible, so A* would return slightly-too-long paths while claiming
