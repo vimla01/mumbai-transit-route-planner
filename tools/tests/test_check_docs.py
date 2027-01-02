@@ -18,7 +18,9 @@ import unittest
 from tools.check_docs import (
     check_counters,
     check_latency_table,
+    check_python_test_count,
     check_web_test_count,
+    count_python_tests,
 )
 
 BENCH = """
@@ -119,6 +121,27 @@ class WebTestCountTest(unittest.TestCase):
         # Running the suite needs node_modules. Skipping is honest; inventing
         # a number would not be.
         self.assertEqual(check_web_test_count(self.README, None), [])
+
+
+class PythonTestCountTest(unittest.TestCase):
+    def test_a_stale_claim_is_caught(self) -> None:
+        # The real case: ARCHITECTURE.md said 103 long after there were 289.
+        problems = check_python_test_count("103 tests run offline in under a second", "doc", 289)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0].readme, "103")
+        self.assertEqual(problems[0].source, "289")
+
+    def test_a_current_claim_passes(self) -> None:
+        self.assertEqual(check_python_test_count("289 tests run offline", "doc", 289), [])
+
+    def test_a_doc_that_does_not_claim_a_count_is_left_alone(self) -> None:
+        self.assertEqual(check_python_test_count("no numbers here", "doc", 289), [])
+
+    def test_the_count_is_worked_out_rather_than_supplied(self) -> None:
+        # The web count has to be passed in, because counting it needs node.
+        # This one does not, so it must never be an argument -- an optional
+        # argument is a check that stops running when somebody forgets it.
+        self.assertGreater(count_python_tests(), 100)
 
 
 if __name__ == "__main__":

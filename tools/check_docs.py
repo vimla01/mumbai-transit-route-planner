@@ -170,13 +170,49 @@ def check_web_test_count(readme: str, actual: int | None) -> list[Mismatch]:
     return []
 
 
+def count_python_tests() -> int:
+    """Count the pipeline suite without running it.
+
+    `unittest` can load a suite and report its size, so this is exact and
+    costs milliseconds. The frontend has no equivalent without node_modules,
+    which is why that count stays an argument -- but a count this file can
+    work out for itself should never be an argument, or the check quietly
+    stops running the day somebody forgets to pass it.
+    """
+    import unittest
+
+    suite = unittest.TestLoader().discover(
+        start_dir=str(ROOT / "pipeline" / "tests"), top_level_dir=str(ROOT)
+    )
+    return suite.countTestCases()
+
+
+def check_python_test_count(text: str, where: str, actual: int) -> list[Mismatch]:
+    """A doc's claim about the size of the pipeline suite.
+
+    ARCHITECTURE.md said "103 tests run offline" long after there were 289.
+    Nobody noticed, because nothing connects a sentence to the thing it
+    describes.
+    """
+    m = re.search(r"(\d+) tests run offline", text)
+    if not m:
+        return []
+    if int(m[1]) != actual:
+        return [Mismatch(f"pipeline test count in {where}", m[1], str(actual), "unittest")]
+    return []
+
+
 def run(web_test_count: int | None = None) -> list[Mismatch]:
     readme = (ROOT / "README.md").read_text()
     bench = (ROOT / "docs" / "BENCHMARKS.md").read_text()
+    architecture = (ROOT / "docs" / "ARCHITECTURE.md").read_text()
+    python_tests = count_python_tests()
     return [
         *check_latency_table(readme, bench),
         *check_counters(readme, bench),
         *check_web_test_count(readme, web_test_count),
+        *check_python_test_count(architecture, "docs/ARCHITECTURE.md", python_tests),
+        *check_python_test_count(readme, "README.md", python_tests),
     ]
 
 
