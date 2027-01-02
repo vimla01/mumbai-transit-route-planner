@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
+FIXTURE_TIMES = "testdata/smoke-feed/stop_times.txt"
 
 
 class Mismatch(NamedTuple):
@@ -46,11 +47,17 @@ class Mismatch(NamedTuple):
     readme: str
     source: str
     where: str
+    # Most claims are copied INTO README.md, which is why `readme` is named
+    # that. Some are one link further down the chain -- an expectation in a
+    # test file that must match the fixture it asserts against -- so the label
+    # is overridable rather than hardcoded, to stop the output naming the
+    # wrong file as the source of a value.
+    claimed_in: str = "README.md"
 
     def __str__(self) -> str:
         return (
             f"{self.what}\n"
-            f"    README.md says : {self.readme}\n"
+            f"    {self.claimed_in} says : {self.readme}\n"
             f"    {self.where} says : {self.source}"
         )
 
@@ -202,6 +209,45 @@ def check_python_test_count(text: str, where: str, actual: int) -> list[Mismatch
     return []
 
 
+def check_smoke_fixture(readme: str, checker: str, times: str) -> list[Mismatch]:
+    """Check the chain README -> smoke_check.py -> testdata/smoke-feed.
+
+    The README quotes the smoke test's expected arrival. That number is an
+    assertion in testdata/smoke_check.py, which in turn is only meaningful if
+    it matches the fixture's stop_times.txt. Two links, both checked here, so
+    that editing the fixture cannot leave either the checker or the prose
+    quietly describing a journey the feed no longer offers.
+    """
+    out: list[Mismatch] = []
+
+    # The fixture is the source of truth: T1's last call is the arrival the
+    # whole chain is about. Parsed rather than hardcoded so that moving the
+    # train moves the expectation too.
+    last_t1 = [r.split(",") for r in times.strip().splitlines()[1:]
+               if r.startswith("T1,")]
+    if not last_t1:
+        return [Mismatch("smoke fixture", "-", "no T1 rows", FIXTURE_TIMES)]
+    fixture_arrival = last_t1[-1][1]
+
+    m = re.search(r'"arrive": "(\d\d:\d\d:\d\d)"', checker)
+    if not m:
+        out.append(Mismatch("smoke expected arrival", "-", "not found",
+                            FIXTURE_TIMES, claimed_in="testdata/smoke_check.py"))
+    elif m.group(1) != fixture_arrival:
+        out.append(Mismatch("smoke expected arrival", m.group(1),
+                            fixture_arrival, FIXTURE_TIMES,
+                            claimed_in="testdata/smoke_check.py"))
+
+    m = re.search(r"arrive \*\*(\d\d:\d\d:\d\d)\*\*", readme)
+    if not m:
+        out.append(Mismatch("README smoke arrival", "-", "not found",
+                            "README.md"))
+    elif m.group(1) != fixture_arrival:
+        out.append(Mismatch("README smoke arrival", m.group(1),
+                            fixture_arrival, FIXTURE_TIMES))
+    return out
+
+
 def run(web_test_count: int | None = None) -> list[Mismatch]:
     readme = (ROOT / "README.md").read_text()
     bench = (ROOT / "docs" / "BENCHMARKS.md").read_text()
@@ -213,6 +259,11 @@ def run(web_test_count: int | None = None) -> list[Mismatch]:
         *check_web_test_count(readme, web_test_count),
         *check_python_test_count(architecture, "docs/ARCHITECTURE.md", python_tests),
         *check_python_test_count(readme, "README.md", python_tests),
+        *check_smoke_fixture(
+            readme,
+            (ROOT / "testdata" / "smoke_check.py").read_text(),
+            (ROOT / FIXTURE_TIMES).read_text(),
+        ),
     ]
 
 

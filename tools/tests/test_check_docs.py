@@ -19,6 +19,7 @@ from tools.check_docs import (
     check_counters,
     check_latency_table,
     check_python_test_count,
+    check_smoke_fixture,
     check_web_test_count,
     count_python_tests,
 )
@@ -142,6 +143,49 @@ class PythonTestCountTest(unittest.TestCase):
         # This one does not, so it must never be an argument -- an optional
         # argument is a check that stops running when somebody forgets it.
         self.assertGreater(count_python_tests(), 100)
+
+
+TIMES = (
+    "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+    "T1,09:00:00,09:00:00,S1,1\n"
+    "T1,09:20:00,09:20:00,S3,3\n"
+)
+CHECKER = '    {"kind": "ride", "depart": "09:00:00", "arrive": "09:20:00"},'
+README = "ride trip `T1` on route `R1`, arrive **09:20:00**."
+
+
+class SmokeFixtureChain(unittest.TestCase):
+    """The README quotes a time that smoke_check.py asserts and the fixture
+    defines. All three must say the same thing."""
+
+    def test_agreement_passes(self) -> None:
+        self.assertEqual(check_smoke_fixture(README, CHECKER, TIMES), [])
+
+    def test_a_fixture_that_moved_is_caught_in_both_places(self) -> None:
+        moved = TIMES.replace("09:20:00,09:20:00", "09:31:00,09:31:00")
+        problems = check_smoke_fixture(README, CHECKER, moved)
+        self.assertEqual(len(problems), 2)
+        for p in problems:
+            self.assertEqual(p.source, "09:31:00")
+
+    def test_the_checker_is_named_as_the_claimant_not_the_readme(self) -> None:
+        # A mismatch in smoke_check.py that printed "README.md says" would
+        # send the reader to the wrong file.
+        moved = TIMES.replace("09:20:00,09:20:00", "09:31:00,09:31:00")
+        claimants = {p.claimed_in for p in check_smoke_fixture(README, CHECKER, moved)}
+        self.assertEqual(claimants, {"README.md", "testdata/smoke_check.py"})
+
+    def test_an_assertion_that_vanished_is_a_failure_not_a_pass(self) -> None:
+        # The bug this whole file exists because of: absent must not mean agreed.
+        problems = check_smoke_fixture(README, "no expectations here", TIMES)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0].source, "not found")
+
+    def test_a_fixture_with_no_trip_is_a_failure(self) -> None:
+        header = TIMES.splitlines()[0] + "\n"
+        problems = check_smoke_fixture(README, CHECKER, header)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0].source, "no T1 rows")
 
 
 if __name__ == "__main__":

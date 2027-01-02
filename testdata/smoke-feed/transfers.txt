@@ -1,0 +1,4 @@
+from_stop_id,to_stop_id,transfer_type,min_transfer_time,lokal_walk_metres,lokal_hops
+S1,S1,2,240,0,1
+S2,S2,2,240,0,1
+S3,S3,2,240,0,1

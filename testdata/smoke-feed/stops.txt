@@ -1,0 +1,4 @@
+stop_id,stop_name,stop_lat,stop_lon
+S1,Alpha,19.0000000,72.8000000
+S2,Bravo,19.0270000,72.8000000
+S3,Charlie,19.0540000,72.8000000

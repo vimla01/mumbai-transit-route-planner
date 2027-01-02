@@ -173,3 +173,30 @@ jobs:
           if docker run --rm lokal:ci; then
             echo "expected a non-zero exit with no feed mounted"; exit 1
           fi
+
+      # The step above proves only the FAILURE path: the image starts and
+      # refuses to run without a feed. An image whose binary could load a feed
+      # but never plan a journey would pass it. This mounts a feed the
+      # repository owns and asserts on an exact journey, so a green badge here
+      # means the container really served one.
+      #
+      # data/gtfs cannot be used: it is built from a proprietary archive and is
+      # gitignored, so CI has never seen it. testdata/smoke-feed is three stops
+      # and two trips, small enough to check the expected answer by hand.
+      - name: It serves a journey from a mounted feed
+        run: |
+          docker run --rm -d --name lokal-smoke -p 8080:8080 \
+            -v "$PWD/testdata/smoke-feed:/feed:ro" lokal:ci
+          # Poll rather than sleep: a fixed wait either wastes time or flakes
+          # when the runner is busy.
+          for i in $(seq 1 30); do
+            curl -sf localhost:8080/health >/dev/null && break
+            sleep 1
+          done
+          python3 -I testdata/smoke_check.py http://localhost:8080
+
+      # Either way: when the check above fails, the container's own log is the
+      # first thing worth reading, and the container is gone after the job.
+      - name: Container log
+        if: always()
+        run: docker logs lokal-smoke || true

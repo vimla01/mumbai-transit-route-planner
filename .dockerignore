@@ -12,6 +12,9 @@ web/dist/
 router/bin/
 load/
 docs/
+# The smoke fixture is mounted into the container at run time, never built
+# into it, so it has no business travelling with the build context.
+testdata/
 *.md
 .git/
 .github/
